@@ -2,7 +2,7 @@ name: Android CI
 
 on:
   push:
-    branches: [master, dvr-growing-timeline, just-player-original]
+    branches: [master, dvr-growing-timeline, just-player-original, fix/catchup-stop-at-end]
   pull_request:
     branches: [master]
   workflow_dispatch:
