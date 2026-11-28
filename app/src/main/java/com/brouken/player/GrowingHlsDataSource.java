@@ -10,6 +10,7 @@ import androidx.media3.datasource.TransferListener;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 
@@ -22,24 +23,37 @@ import java.util.Map;
  * playback only, remove that final marker from media-playlist responses.
  * Media3's normal HLS playlist tracker then polls the URL and updates its
  * timeline as the server appends segments. Segment requests remain untouched.
+ *
+ * A Stalker catch-up playlist that stops changing is eventually returned with
+ * its original ENDLIST marker, allowing Media3 to finish playback instead of
+ * retrying an exhausted live edge forever.
  */
 final class GrowingHlsDataSource implements DataSource {
+    private static final long MIN_END_OF_GROWTH_WAIT_MS = 15_000L;
+
     private final DataSource upstream;
     private final boolean rewritePlaylists;
     private final boolean detectStalkerCatchupPlaylist;
+    private final PlaylistGrowthTracker growthTracker;
     private byte[] playlist;
     private int playlistPosition;
 
-    GrowingHlsDataSource(DataSource upstream, boolean rewritePlaylists, boolean detectStalkerCatchupPlaylist) {
+    GrowingHlsDataSource(DataSource upstream, boolean rewritePlaylists,
+            boolean detectStalkerCatchupPlaylist, PlaylistGrowthTracker growthTracker) {
         this.upstream = upstream;
         this.rewritePlaylists = rewritePlaylists;
         this.detectStalkerCatchupPlaylist = detectStalkerCatchupPlaylist;
+        this.growthTracker = growthTracker;
     }
 
     static final class Factory implements DataSource.Factory {
         private final DataSource.Factory upstreamFactory;
         private final boolean rewritePlaylists;
         private final boolean detectStalkerCatchupPlaylist;
+        // Shared by every DataSource created for this media source. Media3
+        // creates a new DataSource for each playlist refresh, so the state
+        // must live in the factory rather than in an individual request.
+        private final PlaylistGrowthTracker growthTracker = new PlaylistGrowthTracker();
 
         Factory(DataSource.Factory upstreamFactory, boolean rewritePlaylists,
                 boolean detectStalkerCatchupPlaylist) {
@@ -50,7 +64,94 @@ final class GrowingHlsDataSource implements DataSource {
 
         @Override
         public DataSource createDataSource() {
-            return new GrowingHlsDataSource(upstreamFactory.createDataSource(), rewritePlaylists, detectStalkerCatchupPlaylist);
+            return new GrowingHlsDataSource(upstreamFactory.createDataSource(),
+                    rewritePlaylists, detectStalkerCatchupPlaylist, growthTracker);
+        }
+    }
+
+    /**
+     * Tracks actual segment-list growth across playlist refresh requests.
+     * A single unchanged response is not enough to end playback: providers
+     * can briefly delay publishing the next segment.
+     */
+    private static final class PlaylistGrowthTracker {
+        private final Map<String, PlaylistProgress> progressByPlaylist = new HashMap<>();
+
+        synchronized boolean hasFinishedGrowing(Uri uri, String body) {
+            if (uri == null) return false;
+
+            String key = uri.toString();
+            String fingerprint = getPlaylistFingerprint(body);
+            if (fingerprint == null) return false;
+
+            long nowMs = System.nanoTime() / 1_000_000L;
+            long targetDurationMs = getTargetDurationMs(body);
+            long gracePeriodMs = Math.max(MIN_END_OF_GROWTH_WAIT_MS,
+                    targetDurationMs > 0 ? targetDurationMs * 2L : 0L);
+
+            PlaylistProgress progress = progressByPlaylist.get(key);
+            if (progress == null || !progress.fingerprint.equals(fingerprint)) {
+                progressByPlaylist.put(key, new PlaylistProgress(fingerprint, nowMs));
+                // Keep the tracker bounded if a playlist URL contains
+                // per-session tokens and many sources are opened in a row.
+                if (progressByPlaylist.size() > 32) {
+                    progressByPlaylist.clear();
+                    progressByPlaylist.put(key, new PlaylistProgress(fingerprint, nowMs));
+                }
+                return false;
+            }
+
+            return nowMs - progress.unchangedSinceMs >= gracePeriodMs;
+        }
+
+        private static String getPlaylistFingerprint(String body) {
+            long mediaSequence = 0L;
+            int segmentCount = 0;
+            String lastSegment = null;
+            String[] lines = body.split("\\r?\\n");
+            for (String rawLine : lines) {
+                String line = rawLine.trim();
+                if (line.startsWith("#EXT-X-MEDIA-SEQUENCE:")) {
+                    try {
+                        mediaSequence = Long.parseLong(
+                                line.substring("#EXT-X-MEDIA-SEQUENCE:".length()).trim());
+                    } catch (NumberFormatException ignored) {
+                        // Keep the default sequence; the final segment still
+                        // distinguishes normal playlist updates.
+                    }
+                } else if (!line.isEmpty() && !line.startsWith("#")) {
+                    segmentCount++;
+                    lastSegment = line;
+                }
+            }
+            if (segmentCount == 0 || lastSegment == null) return null;
+            return mediaSequence + "|" + segmentCount + "|" + lastSegment;
+        }
+
+        private static long getTargetDurationMs(String body) {
+            String prefix = "#EXT-X-TARGETDURATION:";
+            for (String line : body.split("\\r?\\n")) {
+                String trimmed = line.trim();
+                if (trimmed.startsWith(prefix)) {
+                    try {
+                        double seconds = Double.parseDouble(trimmed.substring(prefix.length()).trim());
+                        return (long) (seconds * 1000.0);
+                    } catch (NumberFormatException ignored) {
+                        return 0L;
+                    }
+                }
+            }
+            return 0L;
+        }
+
+        private static final class PlaylistProgress {
+            final String fingerprint;
+            final long unchangedSinceMs;
+
+            PlaylistProgress(String fingerprint, long unchangedSinceMs) {
+                this.fingerprint = fingerprint;
+                this.unchangedSinceMs = unchangedSinceMs;
+            }
         }
     }
 
@@ -104,20 +205,27 @@ final class GrowingHlsDataSource implements DataSource {
             if (count > 0) output.write(buffer, 0, count);
         }
 
-        String body = new String(output.toByteArray(), StandardCharsets.UTF_8);
+        byte[] originalPlaylist = output.toByteArray();
+        String body = new String(originalPlaylist, StandardCharsets.UTF_8);
         if (!body.startsWith("#EXTM3U")) {
-            playlist = output.toByteArray();
+            playlist = originalPlaylist;
         } else {
             // Some Stalker portals return catch-up HLS as a VOD playlist with
             // ENDLIST even while the selected programme is still being aired.
             // For Stalker URLs, opt in only when the playlist itself has both
-            // VOD and ENDLIST markers. Ordinary live playlists are passed
-            // through untouched, so their playback is not altered.
+            // VOD and ENDLIST markers. Ordinary live playlists are untouched.
             boolean stalkerCatchupPlaylist = detectStalkerCatchupPlaylist
                     && body.contains("#EXT-X-PLAYLIST-TYPE:VOD")
                     && body.contains("#EXT-X-ENDLIST");
-            if (!rewritePlaylists && !stalkerCatchupPlaylist) {
-                playlist = output.toByteArray();
+
+            // Do not mistake a temporary pause in segment publication for
+            // programme completion. Only after the segment list has remained
+            // unchanged for a conservative grace period do we restore the
+            // provider's original ENDLIST and let Media3 signal playback end.
+            if (stalkerCatchupPlaylist && growthTracker.hasFinishedGrowing(uri, body)) {
+                playlist = originalPlaylist;
+            } else if (!rewritePlaylists && !stalkerCatchupPlaylist) {
+                playlist = originalPlaylist;
             } else {
                 String refreshed = body
                         .replaceAll("(?m)^#EXT-X-PLAYLIST-TYPE:VOD[ \\t]*\\r?\\n?", "#EXT-X-PLAYLIST-TYPE:EVENT\\n")
