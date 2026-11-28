@@ -2,9 +2,9 @@ name: Android CI
 
 on:
   push:
-    branches: [master]
+    branches: [master, experimental-catchup-stop-at-end]
   pull_request:
-    branches: [master]
+    branches: [master, experimental-buffer-upgrades]
 
 jobs:
   build:
