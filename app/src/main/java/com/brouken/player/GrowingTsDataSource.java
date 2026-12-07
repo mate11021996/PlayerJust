@@ -87,18 +87,22 @@ final class GrowingTsDataSource implements DataSource {
 
         notifyInitializing(dataSpec);
 
+        long initialLength = C.LENGTH_UNSET;
         String scheme = openedUri.getScheme();
         if ("file".equalsIgnoreCase(scheme)) {
             String path = openedUri.getPath();
             if (path == null) {
                 throw new IOException("Local TS recording has no file path");
             }
-            inputStream = new FileInputStream(new File(path));
+            File recordingFile = new File(path);
+            initialLength = recordingFile.length();
+            inputStream = new FileInputStream(recordingFile);
         } else if (ContentResolver.SCHEME_CONTENT.equalsIgnoreCase(scheme)) {
             parcelFileDescriptor = context.getContentResolver().openFileDescriptor(openedUri, "r");
             if (parcelFileDescriptor == null) {
                 throw new IOException("Unable to open local TS recording");
             }
+            initialLength = parcelFileDescriptor.getStatSize();
             inputStream = new ParcelFileDescriptor.AutoCloseInputStream(parcelFileDescriptor);
         } else {
             throw new IOException("Unsupported local recording URI scheme: " + scheme);
@@ -118,9 +122,13 @@ final class GrowingTsDataSource implements DataSource {
         notifyStarted(dataSpec);
         Log.d(TAG, "Opened growing TS source: position=" + dataSpec.position
                 + ", reportedLength=unknown");
-        // Unknown length prevents ProgressiveMediaPeriod from treating the
-        // initial file size as the final length of the recording.
-        return C.LENGTH_UNSET;
+        // Expose the size captured at open to TsExtractor so it can scan the
+        // recording's tail for PCR timestamps and build a seek map for the
+        // entire already-recorded programme. read() deliberately does not cap
+        // reads at this size: it keeps waiting at EOF and can deliver appended
+        // bytes while the recording is still active.
+        Log.d(TAG, "Initial TS length for duration scan: " + initialLength);
+        return initialLength > 0 ? initialLength : C.LENGTH_UNSET;
     }
 
     @Override
