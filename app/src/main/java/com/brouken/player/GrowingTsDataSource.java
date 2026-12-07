@@ -11,6 +11,7 @@ import androidx.media3.common.C;
 import androidx.media3.datasource.DataSource;
 import androidx.media3.datasource.DataSpec;
 import androidx.media3.datasource.TransferListener;
+import androidx.media3.extractor.SeekPoint;
 
 import java.io.File;
 import java.io.FileInputStream;
@@ -167,6 +168,7 @@ final class GrowingTsDataSource implements DataSource {
     private static final long REOPEN_AT_EOF_INTERVAL_MS = 1_000L;
 
     private final Context context;
+    private final FileState fileState;
     private final List<TransferListener> transferListeners = new ArrayList<>();
 
     private FileInputStream inputStream;
