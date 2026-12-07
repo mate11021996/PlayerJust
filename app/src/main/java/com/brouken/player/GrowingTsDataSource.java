@@ -80,7 +80,9 @@ final class GrowingTsDataSource implements DataSource {
         openedDataSpec = dataSpec;
         openedUri = dataSpec.uri;
         closed = false;
-        bytesRemaining = dataSpec.length;
+        // Ignore the fixed length captured by Media3 on the first open. This
+        // source must remain readable past that boundary as the recorder grows.
+        bytesRemaining = C.LENGTH_UNSET;
         lastDataReadMs = SystemClock.elapsedRealtime();
         currentPosition = dataSpec.position;
         lastReopenAttemptMs = 0L;
@@ -128,7 +130,12 @@ final class GrowingTsDataSource implements DataSource {
         // reads at this size: it keeps waiting at EOF and can deliver appended
         // bytes while the recording is still active.
         Log.d(TAG, "Initial TS length for duration scan: " + initialLength);
-        return initialLength > 0 ? initialLength : C.LENGTH_UNSET;
+        if (initialLength > 0) {
+            long remainingLength = Math.max(0L, initialLength - dataSpec.position);
+            return dataSpec.length == C.LENGTH_UNSET
+                    ? remainingLength : Math.min(remainingLength, dataSpec.length);
+        }
+        return C.LENGTH_UNSET;
     }
 
     @Override
