@@ -35,9 +35,12 @@ final class GrowingTsExtractorsFactory implements ExtractorsFactory {
     private static final int MAX_SEEK_POINTS = 4096;
 
     private final ExtractorsFactory upstreamFactory;
+    private final GrowingTsDataSource.FileState fileState;
 
-    GrowingTsExtractorsFactory(ExtractorsFactory upstreamFactory) {
+    GrowingTsExtractorsFactory(ExtractorsFactory upstreamFactory,
+            GrowingTsDataSource.FileState fileState) {
         this.upstreamFactory = upstreamFactory;
+        this.fileState = fileState;
     }
 
     @Override
@@ -50,25 +53,27 @@ final class GrowingTsExtractorsFactory implements ExtractorsFactory {
         return wrap(upstreamFactory.createExtractors(uri, responseHeaders));
     }
 
-    private static Extractor[] wrap(Extractor[] extractors) {
+    private Extractor[] wrap(Extractor[] extractors) {
         Extractor[] wrapped = new Extractor[extractors.length];
         for (int i = 0; i < extractors.length; i++) {
-            wrapped[i] = new GrowingExtractor(extractors[i]);
+            wrapped[i] = new GrowingExtractor(extractors[i], fileState);
         }
         return wrapped;
     }
 
     private static final class GrowingExtractor implements Extractor {
         private final Extractor delegate;
+        private final GrowingTsDataSource.FileState fileState;
         private final GrowingTimeline timeline = new GrowingTimeline();
         private ExtractorOutput output;
         private SeekMap originalSeekMap;
         private DynamicSeekMap dynamicSeekMap;
         private ExtractorInput currentInput;
-        private boolean receivedSeekMap;
+        private volatile boolean receivedSeekMap;
 
-        GrowingExtractor(Extractor delegate) {
+        GrowingExtractor(Extractor delegate, GrowingTsDataSource.FileState fileState) {
             this.delegate = delegate;
+            this.fileState = fileState;
         }
 
         @Override
@@ -79,7 +84,12 @@ final class GrowingTsExtractorsFactory implements ExtractorsFactory {
         @Override
         public void init(ExtractorOutput extractorOutput) {
             output = extractorOutput;
-            dynamicSeekMap = new DynamicSeekMap(timeline, this);
+            dynamicSeekMap = new DynamicSeekMap(timeline, this, fileState);
+            fileState.setOnChangedListener(() -> {
+                if (receivedSeekMap && output != null) {
+                    output.seekMap(dynamicSeekMap);
+                }
+            });
             delegate.init(new ExtractorOutput() {
                 @Override
                 public TrackOutput track(int id, int type) {
@@ -99,6 +109,7 @@ final class GrowingTsExtractorsFactory implements ExtractorsFactory {
                     // not merely the samples decoded so far.
                     originalSeekMap = sourceSeekMap;
                     timeline.setInitialDuration(sourceSeekMap.getDurationUs());
+                    fileState.setBaseDurationUs(sourceSeekMap.getDurationUs());
                     receivedSeekMap = true;
                     output.seekMap(dynamicSeekMap);
                 }
@@ -129,6 +140,7 @@ final class GrowingTsExtractorsFactory implements ExtractorsFactory {
 
         @Override
         public void release() {
+            fileState.setOnChangedListener(null);
             delegate.release();
         }
 
@@ -200,10 +212,13 @@ final class GrowingTsExtractorsFactory implements ExtractorsFactory {
     private static final class DynamicSeekMap implements SeekMap {
         private final GrowingTimeline timeline;
         private final GrowingExtractor owner;
+        private final GrowingTsDataSource.FileState fileState;
 
-        DynamicSeekMap(GrowingTimeline timeline, GrowingExtractor owner) {
+        DynamicSeekMap(GrowingTimeline timeline, GrowingExtractor owner,
+                GrowingTsDataSource.FileState fileState) {
             this.timeline = timeline;
             this.owner = owner;
+            this.fileState = fileState;
         }
 
         @Override
@@ -216,7 +231,8 @@ final class GrowingTsExtractorsFactory implements ExtractorsFactory {
         public long getDurationUs() {
             SeekMap source = owner.originalSeekMap;
             long sourceDurationUs = source == null ? C.TIME_UNSET : source.getDurationUs();
-            return Math.max(sourceDurationUs, timeline.getDurationUs());
+            long durationUs = maxKnownDuration(sourceDurationUs, timeline.getDurationUs());
+            return maxKnownDuration(durationUs, fileState.getEstimatedDurationUs());
         }
 
         @Override
@@ -227,7 +243,17 @@ final class GrowingTsExtractorsFactory implements ExtractorsFactory {
                     || timeUs <= source.getDurationUs())) {
                 return source.getSeekPoints(timeUs);
             }
+            SeekPoint estimatedPoint = fileState.getEstimatedSeekPoint(timeUs);
+            if (estimatedPoint != null) {
+                return new SeekPoints(estimatedPoint);
+            }
             return timeline.getSeekPoints(timeUs);
+        }
+
+        private static long maxKnownDuration(long firstUs, long secondUs) {
+            if (firstUs == C.TIME_UNSET) return secondUs;
+            if (secondUs == C.TIME_UNSET) return firstUs;
+            return Math.max(firstUs, secondUs);
         }
     }
 
