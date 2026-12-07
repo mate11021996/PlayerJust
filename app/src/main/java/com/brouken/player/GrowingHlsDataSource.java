@@ -199,16 +199,16 @@ final class GrowingHlsDataSource implements DataSource {
             // For Stalker URLs, opt in only when the playlist itself has both
             // VOD and ENDLIST markers. Ordinary live playlists are passed
             // through untouched, so their playback is not altered.
-            boolean recognizedGrowingVodPlaylist = (rewritePlaylists || detectStalkerCatchupPlaylist)
-                    && body.contains("#EXT-X-PLAYLIST-TYPE:VOD")
+            boolean recognizedGrowingPlaylist = (rewritePlaylists || detectStalkerCatchupPlaylist)
                     && body.contains("#EXT-X-ENDLIST");
-            // Once a recognized catch-up or local recording playlist has
+            // Handle both VOD and EVENT playlists: providers use either type
+            // for catch-up and active recordings. Once the segment list has
             // stopped changing for a conservative grace period, restore its
-            // original VOD/ENDLIST markers. This lets Media3 finish normally
-            // instead of polling an exhausted playlist and buffering forever.
-            boolean catchupFinished = recognizedGrowingVodPlaylist
+            // original ENDLIST marker so Media3 can finish without endless
+            // polling and buffering.
+            boolean catchupFinished = recognizedGrowingPlaylist
                     && growthTracker.hasFinishedGrowing(uri, body);
-            if (catchupFinished || (!rewritePlaylists && !recognizedGrowingVodPlaylist)) {
+            if (catchupFinished || (!rewritePlaylists && !recognizedGrowingPlaylist)) {
                 playlist = output.toByteArray();
             } else {
                 String refreshed = body
