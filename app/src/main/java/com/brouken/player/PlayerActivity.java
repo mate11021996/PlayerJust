@@ -168,6 +168,9 @@ public class PlayerActivity extends Activity {
     private ImageButton exoSettings;
     private ImageButton exoPlayPause;
     private ProgressBar loadingProgressBar;
+    // Black screen used only when a growing catch-up HLS stream reaches its current edge.
+    private View catchupEdgeBlackout;
+    private boolean growingCatchupHls;
     private PlayerControlView controlView;
     private CustomDefaultTimeBar timeBar;
 
@@ -328,6 +331,15 @@ public class PlayerActivity extends Activity {
         playerView = findViewById(R.id.video_view);
         exoPlayPause = findViewById(R.id.exo_play_pause);
         loadingProgressBar = findViewById(R.id.loading);
+        // Keep the blackout inside PlayerView's overlay layer so playback controls remain usable.
+        FrameLayout playerOverlay = playerView.getOverlayFrameLayout();
+        if (playerOverlay != null) {
+            catchupEdgeBlackout = new View(this);
+            catchupEdgeBlackout.setBackgroundColor(Color.BLACK);
+            catchupEdgeBlackout.setVisibility(View.GONE);
+            playerOverlay.addView(catchupEdgeBlackout, new FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        }
 
         playerView.setShowNextButton(false);
         playerView.setShowPreviousButton(false);
@@ -1171,6 +1183,12 @@ public class PlayerActivity extends Activity {
         haveMedia = mPrefs.mediaUri != null;
         boolean isLocalGrowingHlsRecording = isLikelyLocalGrowingHlsRecording();
         boolean isLocalGrowingTsRecording = isLikelyLocalGrowingTsRecording();
+        growingCatchupHls = isNetworkUri && isLikelyCatchupUrl()
+                && (MimeTypes.APPLICATION_M3U8.equals(mPrefs.mediaType)
+                    || (mPrefs.mediaUri.getPath() != null
+                        && mPrefs.mediaUri.getPath().toLowerCase(Locale.ROOT).endsWith(".m3u8"))
+                    || isLikelyStalkerHlsUrl());
+        if (catchupEdgeBlackout != null) catchupEdgeBlackout.setVisibility(View.GONE);
 
         if (player != null) {
             player.removeListener(playerListener);
@@ -1681,9 +1699,13 @@ public class PlayerActivity extends Activity {
         @SuppressLint("SourceLockedOrientationActivity")
         @Override
         public void onPlaybackStateChanged(int state) {
-            // Clear the buffering overlay whenever Media3 becomes ready again.
-            // This also restores the Play/Pause control after catch-up HLS recovery.
-            if (state == Player.STATE_READY) {
+            // At the moving edge of catch-up, show black instead of a loading spinner.
+            // Keep the player alive and let Media3 resume when the next HLS segment arrives.
+            if (state == Player.STATE_BUFFERING && isAtGrowingCatchupEdge()) {
+                if (catchupEdgeBlackout != null) catchupEdgeBlackout.setVisibility(View.VISIBLE);
+                updateLoading(false);
+            } else if (state == Player.STATE_READY) {
+                if (catchupEdgeBlackout != null) catchupEdgeBlackout.setVisibility(View.GONE);
                 updateLoading(false);
             }
 
@@ -2374,6 +2396,20 @@ public class PlayerActivity extends Activity {
             // Keep controller UI visible - alternative to resetHideCallbacks()
             playerView.setControllerShowTimeoutMs(PlayerActivity.CONTROLLER_TIMEOUT);
         }
+    }
+
+    private boolean isAtGrowingCatchupEdge() {
+        if (!growingCatchupHls || videoLoading || player == null
+                || !player.getPlayWhenReady()) {
+            return false;
+        }
+        long bufferedPositionMs = player.getBufferedPosition();
+        if (bufferedPositionMs == C.TIME_UNSET || bufferedPositionMs == C.TIME_END_OF_SOURCE) {
+            return false;
+        }
+        // Only switch to black after playback has reached the available edge,
+        // not during initial startup or an ordinary mid-stream network stall.
+        return bufferedPositionMs <= player.getCurrentPosition() + 1_000L;
     }
 
     private void updateLoading(final boolean enableLoading) {
