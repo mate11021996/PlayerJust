@@ -62,6 +62,7 @@ final class GrowingTsExtractorsFactory implements ExtractorsFactory {
         private final Extractor delegate;
         private final GrowingTimeline timeline = new GrowingTimeline();
         private ExtractorOutput output;
+        private SeekMap originalSeekMap;
         private DynamicSeekMap dynamicSeekMap;
         private ExtractorInput currentInput;
         private boolean receivedSeekMap;
@@ -78,7 +79,7 @@ final class GrowingTsExtractorsFactory implements ExtractorsFactory {
         @Override
         public void init(ExtractorOutput extractorOutput) {
             output = extractorOutput;
-            dynamicSeekMap = new DynamicSeekMap(timeline);
+            dynamicSeekMap = new DynamicSeekMap(timeline, this);
             delegate.init(new ExtractorOutput() {
                 @Override
                 public TrackOutput track(int id, int type) {
@@ -91,10 +92,13 @@ final class GrowingTsExtractorsFactory implements ExtractorsFactory {
                 }
 
                 @Override
-                public void seekMap(SeekMap ignoredOriginalMap) {
-                    // The original TS seek map uses the file length captured
-                    // at open time. Replace it with one that follows timestamps
-                    // emitted while the file is being appended.
+                public void seekMap(SeekMap sourceSeekMap) {
+                    // Keep the native TS/PCR seek map. With the initial file
+                    // length available, TsExtractor scans near the end of the
+                    // recording and can estimate duration for the whole file,
+                    // not merely the samples decoded so far.
+                    originalSeekMap = sourceSeekMap;
+                    timeline.setInitialDuration(sourceSeekMap.getDurationUs());
                     receivedSeekMap = true;
                     output.seekMap(dynamicSeekMap);
                 }
@@ -195,26 +199,36 @@ final class GrowingTsExtractorsFactory implements ExtractorsFactory {
 
     private static final class DynamicSeekMap implements SeekMap {
         private final GrowingTimeline timeline;
+        private final GrowingExtractor owner;
 
-        DynamicSeekMap(GrowingTimeline timeline) {
+        DynamicSeekMap(GrowingTimeline timeline, GrowingExtractor owner) {
             this.timeline = timeline;
+            this.owner = owner;
         }
 
         @Override
         public boolean isSeekable() {
-            return timeline.isSeekable();
+            SeekMap source = owner.originalSeekMap;
+            return (source != null && source.isSeekable()) || timeline.isSeekable();
         }
 
         @Override
         public long getDurationUs() {
-            return timeline.getDurationUs();
+            SeekMap source = owner.originalSeekMap;
+            long sourceDurationUs = source == null ? C.TIME_UNSET : source.getDurationUs();
+            return Math.max(sourceDurationUs, timeline.getDurationUs());
         }
 
         @Override
         public SeekPoints getSeekPoints(long timeUs) {
+            SeekMap source = owner.originalSeekMap;
+            if (source != null && source.isSeekable()
+                    && (source.getDurationUs() == C.TIME_UNSET
+                    || timeUs <= source.getDurationUs())) {
+                return source.getSeekPoints(timeUs);
+            }
             return timeline.getSeekPoints(timeUs);
         }
-
     }
 
     /**
@@ -229,6 +243,12 @@ final class GrowingTsExtractorsFactory implements ExtractorsFactory {
         private long lastFallbackTimeUs = C.TIME_UNSET;
         private long lastPublishedDurationUs = C.TIME_UNSET;
         private boolean hasVideoTrack;
+
+        synchronized void setInitialDuration(long initialDurationUs) {
+            if (initialDurationUs != C.TIME_UNSET && initialDurationUs > durationUs) {
+                durationUs = initialDurationUs;
+            }
+        }
 
         synchronized void onSample(long timeUs, long position, int flags, int trackType) {
             if (timeUs == C.TIME_UNSET || timeUs < 0 || position < 0) return;
