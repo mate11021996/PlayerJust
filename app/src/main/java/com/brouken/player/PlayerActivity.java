@@ -1184,7 +1184,8 @@ public class PlayerActivity extends Activity {
         boolean isLocalGrowingHlsRecording = isLikelyLocalGrowingHlsRecording();
         boolean isLocalGrowingTsRecording = isLikelyLocalGrowingTsRecording();
         growingCatchupHls = isNetworkUri && isLikelyCatchupUrl()
-                && (MimeTypes.APPLICATION_M3U8.equals(mPrefs.mediaType)
+                && (isPhpTimeshiftUrl()
+                    || MimeTypes.APPLICATION_M3U8.equals(mPrefs.mediaType)
                     || (mPrefs.mediaUri.getPath() != null
                         && mPrefs.mediaUri.getPath().toLowerCase(Locale.ROOT).endsWith(".m3u8"))
                     || isLikelyStalkerHlsUrl());
