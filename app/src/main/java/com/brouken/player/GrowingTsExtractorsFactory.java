@@ -1,6 +1,7 @@
 package com.brouken.player;
 
 import android.net.Uri;
+import android.util.Log;
 
 import androidx.media3.common.C;
 import androidx.media3.common.DataReader;
@@ -30,6 +31,7 @@ import java.util.Map;
  * alter audio/video samples or decoder selection.
  */
 final class GrowingTsExtractorsFactory implements ExtractorsFactory {
+    private static final String TAG = "GrowingTsExtractor";
     private static final long SEEK_MAP_PUBLISH_INTERVAL_US = 500_000L;
     private static final long FALLBACK_SEEK_POINT_INTERVAL_US = 2_000_000L;
     private static final int MAX_SEEK_POINTS = 4096;
@@ -135,7 +137,20 @@ final class GrowingTsExtractorsFactory implements ExtractorsFactory {
         @Override
         public void seek(long position, long timeUs) {
             currentInput = null;
-            delegate.seek(position, timeUs);
+            if (fileState.isBeyondInitialDuration(timeUs)
+                    && fileState.getEstimatedSeekPoint(timeUs) != null) {
+                // ProgressiveMediaPeriod has already positioned the data
+                // source using our estimated byte offset. Do not start
+                // TsExtractor's PCR binary search: its seeker was initialized
+                // with the shorter file size from the recording's open time.
+                // Keep the existing timestamp-adjuster offset and parse from
+                // the estimated point with a short keyframe pre-roll.
+                Log.d(TAG, "Direct seek into appended TS data: timeUs=" + timeUs
+                        + ", bytePosition=" + position);
+                delegate.seek(position, /* timeUs= */ 0L);
+            } else {
+                delegate.seek(position, timeUs);
+            }
         }
 
         @Override
