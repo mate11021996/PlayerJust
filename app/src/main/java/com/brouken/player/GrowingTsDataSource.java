@@ -19,6 +19,9 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.TimeUnit;
 
 /**
  * Reads a local recording while its TS file is still being appended.
@@ -30,6 +33,135 @@ import java.util.Map;
  */
 final class GrowingTsDataSource implements DataSource {
     private static final String TAG = "GrowingTsDataSource";
+
+    /**
+     * Tracks the active document independently of the playback read position.
+     * Its duration estimate is based on the initial file size and the native
+     * TS/PCR duration measured by Media3 when the recording is opened.
+     */
+    static final class FileState {
+        private final Context context;
+        private Uri uri;
+        private long initialLength = C.LENGTH_UNSET;
+        private long currentLength = C.LENGTH_UNSET;
+        private long baseDurationUs = C.TIME_UNSET;
+        private Runnable onChanged;
+        private ScheduledExecutorService watcher;
+
+        FileState(Context context) {
+            this.context = context.getApplicationContext();
+        }
+
+        synchronized void start(Uri uri, long fileLength) {
+            this.uri = uri;
+            if (initialLength == C.LENGTH_UNSET && fileLength > 0) {
+                initialLength = fileLength;
+            }
+            if (fileLength > currentLength) {
+                currentLength = fileLength;
+            }
+            if (watcher == null) {
+                watcher = Executors.newSingleThreadScheduledExecutor(runnable -> {
+                    Thread thread = new Thread(runnable, "GrowingTsFileWatcher");
+                    thread.setDaemon(true);
+                    return thread;
+                });
+                watcher.scheduleWithFixedDelay(this::refreshLength, 1, 1, TimeUnit.SECONDS);
+            }
+        }
+
+        synchronized void setBaseDurationUs(long durationUs) {
+            if (durationUs != C.TIME_UNSET && durationUs > 0) {
+                baseDurationUs = durationUs;
+            }
+            notifyChanged();
+        }
+
+        synchronized void setOnChangedListener(Runnable listener) {
+            onChanged = listener;
+        }
+
+        synchronized long getEstimatedDurationUs() {
+            if (baseDurationUs == C.TIME_UNSET || initialLength <= 0
+                    || currentLength <= initialLength) {
+                return baseDurationUs;
+            }
+            double addedDurationUs = (double) (currentLength - initialLength)
+                    * (double) baseDurationUs / (double) initialLength;
+            return baseDurationUs + (long) addedDurationUs;
+        }
+
+        synchronized SeekPoint getEstimatedSeekPoint(long requestedTimeUs) {
+            if (baseDurationUs == C.TIME_UNSET || initialLength <= 0
+                    || requestedTimeUs <= baseDurationUs
+                    || currentLength <= initialLength) {
+                return null;
+            }
+            double extraBytes = (double) (requestedTimeUs - baseDurationUs)
+                    * (double) initialLength / (double) baseDurationUs;
+            long position = initialLength + (long) extraBytes;
+            long maxPosition = Math.max(0L, currentLength - 188L);
+            position = Math.min(position, maxPosition);
+            position -= position % 188L;
+            return new SeekPoint(requestedTimeUs, position);
+        }
+
+        synchronized void stop() {
+            if (watcher != null) {
+                watcher.shutdownNow();
+                watcher = null;
+            }
+            onChanged = null;
+            uri = null;
+        }
+
+        private void refreshLength() {
+            Uri currentUri;
+            synchronized (this) {
+                currentUri = uri;
+            }
+            if (currentUri == null) return;
+
+            long size = queryCurrentLength(currentUri);
+            Runnable listener = null;
+            synchronized (this) {
+                if (size > currentLength) {
+                    currentLength = size;
+                    listener = onChanged;
+                }
+            }
+            if (listener != null) {
+                listener.run();
+            }
+        }
+
+        private long queryCurrentLength(Uri target) {
+            try {
+                if ("file".equalsIgnoreCase(target.getScheme())) {
+                    String path = target.getPath();
+                    return path == null ? C.LENGTH_UNSET : new File(path).length();
+                }
+                if (ContentResolver.SCHEME_CONTENT.equalsIgnoreCase(target.getScheme())) {
+                    ParcelFileDescriptor descriptor =
+                            context.getContentResolver().openFileDescriptor(target, "r");
+                    if (descriptor == null) return C.LENGTH_UNSET;
+                    try {
+                        return descriptor.getStatSize();
+                    } finally {
+                        descriptor.close();
+                    }
+                }
+            } catch (Exception error) {
+                Log.d(TAG, "Unable to refresh current recording length", error);
+            }
+            return C.LENGTH_UNSET;
+        }
+
+        private void notifyChanged() {
+            Runnable listener = onChanged;
+            if (listener != null) listener.run();
+        }
+    }
     private static final long EOF_POLL_INTERVAL_MS = 250L;
     private static final long END_OF_GROWTH_TIMEOUT_MS = 60_000L;
     private static final long REOPEN_AT_EOF_INTERVAL_MS = 1_000L;
@@ -49,20 +181,23 @@ final class GrowingTsDataSource implements DataSource {
     private boolean transferStarted;
     private volatile boolean closed;
 
-    GrowingTsDataSource(Context context) {
+    GrowingTsDataSource(Context context, FileState fileState) {
         this.context = context.getApplicationContext();
+        this.fileState = fileState;
     }
 
     static final class Factory implements DataSource.Factory {
         private final Context context;
+        private final FileState fileState;
 
-        Factory(Context context) {
+        Factory(Context context, FileState fileState) {
             this.context = context.getApplicationContext();
+            this.fileState = fileState;
         }
 
         @Override
         public DataSource createDataSource() {
-            return new GrowingTsDataSource(context);
+            return new GrowingTsDataSource(context, fileState);
         }
     }
 
@@ -119,6 +254,7 @@ final class GrowingTsDataSource implements DataSource {
             throw new IOException("Local recording provider does not support byte seeking", error);
         }
 
+        fileState.start(openedUri, initialLength);
         opened = true;
         transferStarted = true;
         notifyStarted(dataSpec);
