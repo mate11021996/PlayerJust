@@ -114,7 +114,9 @@ final class GrowingTsDataSource implements DataSource {
             long maxPosition = Math.max(0L, currentLength - 188L);
             position = Math.min(position, maxPosition);
             position -= position % 188L;
-            return new SeekPoint(prerollTimeUs, position);
+            // Keep the requested media time for Media3 seek resolution; only
+            // the byte position is moved earlier for decoder pre-roll.
+            return new SeekPoint(requestedTimeUs, position);
         }
 
         synchronized void stop() {
