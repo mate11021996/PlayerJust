@@ -879,7 +879,15 @@ public class PlayerActivity extends Activity {
                     long seekMax = player.getDuration();
                     if (seekMax != C.TIME_UNSET && seekTo > seekMax)
                         seekTo = seekMax;
-                    player.setSeekParameters(SeekParameters.EXACT);
+                    boolean catchupLive = isLikelyCatchupUrl() && player.isCurrentWindowLive();
+                    if (catchupLive) {
+                        // Stay inside already-buffered HLS media near the moving
+                        // catch-up edge instead of seeking into a segment that is
+                        // not ready yet and triggering a short rebuffer.
+                        seekTo = keepCatchupSeekInsideBuffer(seekTo);
+                    }
+                    player.setSeekParameters(catchupLive
+                            ? SeekParameters.CLOSEST_SYNC : SeekParameters.EXACT);
                     player.seekTo(seekTo);
                     final String message = Utils.formatMilisSign(seekTo - playerView.keySeekStart) + "\n" + Utils.formatMilis(seekTo);
                     playerView.setCustomErrorMessage(message);
@@ -2183,8 +2191,31 @@ public class PlayerActivity extends Activity {
         snackbar.show();
     }
 
+    private long keepCatchupSeekInsideBuffer(long requestedPositionMs) {
+        if (player == null || requestedPositionMs <= player.getCurrentPosition()) {
+            return requestedPositionMs;
+        }
+        long bufferedPositionMs = player.getBufferedPosition();
+        if (bufferedPositionMs == C.TIME_UNSET
+                || bufferedPositionMs == C.TIME_END_OF_SOURCE) {
+            return requestedPositionMs;
+        }
+
+        // Keep a small safety margin before the last fully buffered sample.
+        // If there is not enough forward buffer, stay at the current position
+        // and let playback advance naturally while the playlist refreshes.
+        final long safetyMarginMs = 3_000L;
+        long safeForwardLimitMs = Math.max(player.getCurrentPosition(),
+                bufferedPositionMs - safetyMarginMs);
+        return Math.min(requestedPositionMs, safeForwardLimitMs);
+    }
+
     void reportScrubbing(long position) {
-        final long diff = position - scrubbingStart;
+        long safePosition = position;
+        if (player != null && isLikelyCatchupUrl() && player.isCurrentWindowLive()) {
+            safePosition = keepCatchupSeekInsideBuffer(position);
+        }
+        final long diff = safePosition - scrubbingStart;
         if (Math.abs(diff) > 1000) {
             scrubbingNoticeable = true;
         }
@@ -2195,7 +2226,7 @@ public class PlayerActivity extends Activity {
         if (frameRendered) {
             frameRendered = false;
             if (player != null) {
-                player.seekTo(position);
+                player.seekTo(safePosition);
             }
         }
     }
