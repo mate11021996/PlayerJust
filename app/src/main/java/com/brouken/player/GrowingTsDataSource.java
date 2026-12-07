@@ -31,7 +31,8 @@ import java.util.Map;
 final class GrowingTsDataSource implements DataSource {
     private static final String TAG = "GrowingTsDataSource";
     private static final long EOF_POLL_INTERVAL_MS = 250L;
-    private static final long END_OF_GROWTH_TIMEOUT_MS = 15_000L;
+    private static final long END_OF_GROWTH_TIMEOUT_MS = 60_000L;
+    private static final long REOPEN_AT_EOF_INTERVAL_MS = 1_000L;
 
     private final Context context;
     private final List<TransferListener> transferListeners = new ArrayList<>();
@@ -42,6 +43,8 @@ final class GrowingTsDataSource implements DataSource {
     private Uri openedUri;
     private long bytesRemaining = C.LENGTH_UNSET;
     private long lastDataReadMs;
+    private long currentPosition;
+    private long lastReopenAttemptMs;
     private boolean opened;
     private boolean transferStarted;
     private volatile boolean closed;
@@ -79,6 +82,8 @@ final class GrowingTsDataSource implements DataSource {
         closed = false;
         bytesRemaining = dataSpec.length;
         lastDataReadMs = SystemClock.elapsedRealtime();
+        currentPosition = dataSpec.position;
+        lastReopenAttemptMs = 0L;
 
         notifyInitializing(dataSpec);
 
@@ -141,6 +146,7 @@ final class GrowingTsDataSource implements DataSource {
 
             if (read > 0) {
                 lastDataReadMs = SystemClock.elapsedRealtime();
+                currentPosition += read;
                 if (bytesRemaining != C.LENGTH_UNSET) {
                     bytesRemaining -= read;
                 }
@@ -155,10 +161,19 @@ final class GrowingTsDataSource implements DataSource {
             // A regular file descriptor can be read again after another
             // process appends bytes to the same file. Do not signal EOF at the
             // first end-of-file observation.
-            long idleMs = SystemClock.elapsedRealtime() - lastDataReadMs;
+            long nowMs = SystemClock.elapsedRealtime();
+            long idleMs = nowMs - lastDataReadMs;
             if (bytesRemaining != C.LENGTH_UNSET || idleMs >= END_OF_GROWTH_TIMEOUT_MS) {
                 Log.d(TAG, "TS recording reached stable EOF after " + idleMs + " ms");
                 return C.RESULT_END_OF_INPUT;
+            }
+
+            // SAF providers may expose a snapshot-backed descriptor whose EOF
+            // never advances when another app appends to the document. Reopen
+            // the same URI periodically and resume at the exact byte offset.
+            if (nowMs - lastReopenAttemptMs >= REOPEN_AT_EOF_INTERVAL_MS) {
+                lastReopenAttemptMs = nowMs;
+                reopenAtCurrentPosition();
             }
 
             try {
@@ -170,6 +185,41 @@ final class GrowingTsDataSource implements DataSource {
         }
 
         return C.RESULT_END_OF_INPUT;
+    }
+
+    private void reopenAtCurrentPosition() throws IOException {
+        if (closed || openedUri == null) return;
+        FileInputStream replacement = null;
+        ParcelFileDescriptor replacementDescriptor = null;
+        String scheme = openedUri.getScheme();
+        try {
+            if ("file".equalsIgnoreCase(scheme)) {
+                String path = openedUri.getPath();
+                if (path == null) return;
+                replacement = new FileInputStream(new File(path));
+            } else if (ContentResolver.SCHEME_CONTENT.equalsIgnoreCase(scheme)) {
+                replacementDescriptor = context.getContentResolver()
+                        .openFileDescriptor(openedUri, "r");
+                if (replacementDescriptor == null) return;
+                replacement = new ParcelFileDescriptor.AutoCloseInputStream(replacementDescriptor);
+            } else {
+                return;
+            }
+            replacement.getChannel().position(currentPosition);
+            FileInputStream previous = inputStream;
+            inputStream = replacement;
+            parcelFileDescriptor = replacementDescriptor;
+            replacement = null;
+            if (previous != null) previous.close();
+            Log.d(TAG, "Reopened growing TS at byte " + currentPosition);
+        } catch (IOException | UnsupportedOperationException error) {
+            if (replacement != null) {
+                try { replacement.close(); } catch (IOException ignored) { }
+            } else if (replacementDescriptor != null) {
+                try { replacementDescriptor.close(); } catch (IOException ignored) { }
+            }
+            Log.d(TAG, "Could not refresh TS descriptor at byte " + currentPosition, error);
+        }
     }
 
     @Override
