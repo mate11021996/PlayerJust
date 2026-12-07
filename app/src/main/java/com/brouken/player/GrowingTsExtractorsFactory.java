@@ -215,10 +215,6 @@ final class GrowingTsExtractorsFactory implements ExtractorsFactory {
             return timeline.getSeekPoints(timeUs);
         }
 
-        @Override
-        public boolean isEstimated() {
-            return true;
-        }
     }
 
     /**
