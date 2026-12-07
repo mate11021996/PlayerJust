@@ -888,7 +888,9 @@ public class PlayerActivity extends Activity {
                     }
                     player.setSeekParameters(catchupLive
                             ? SeekParameters.CLOSEST_SYNC : SeekParameters.EXACT);
-                    player.seekTo(seekTo);
+                    if (seekTo > pos + 250L) {
+                        player.seekTo(seekTo);
+                    }
                     final String message = Utils.formatMilisSign(seekTo - playerView.keySeekStart) + "\n" + Utils.formatMilis(seekTo);
                     playerView.setCustomErrorMessage(message);
                     return true;
@@ -2225,7 +2227,8 @@ public class PlayerActivity extends Activity {
         }
         if (frameRendered) {
             frameRendered = false;
-            if (player != null) {
+            if (player != null
+                    && Math.abs(safePosition - player.getCurrentPosition()) > 250L) {
                 player.seekTo(safePosition);
             }
         }
