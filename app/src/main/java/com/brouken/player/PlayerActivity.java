@@ -124,6 +124,7 @@ public class PlayerActivity extends Activity {
 
     public CustomPlayerView playerView;
     public static ExoPlayer player;
+    private GrowingTsDataSource.FileState growingTsFileState;
     private YouTubeOverlay youTubeOverlay;
 
     private Object mPictureInPictureParamsBuilder;
@@ -1154,6 +1155,7 @@ public class PlayerActivity extends Activity {
     }
 
     public void initializePlayer() {
+        stopGrowingTsFileState();
         catchupRecoveryAttempts = 0;
         boolean isNetworkUri = Utils.isSupportedNetworkUri(mPrefs.mediaUri);
         haveMedia = mPrefs.mediaUri != null;
@@ -1250,11 +1252,12 @@ public class PlayerActivity extends Activity {
                     growingDataSourceFactory, extractorsFactory));
         } else if (haveMedia && isLocalGrowingTsRecording) {
             // A single TS recording is a progressive file, not an HLS playlist.
-            // Keep its file descriptor open at EOF while the DVR app appends
-            // packets, and republish the duration from newly extracted PTS.
+            // Watch the document size independently of playback position so the
+            // seekable duration grows while the user is still watching its start.
+            growingTsFileState = new GrowingTsDataSource.FileState(this);
             playerBuilder.setMediaSourceFactory(new ProgressiveMediaSource.Factory(
-                    new GrowingTsDataSource.Factory(this),
-                    new GrowingTsExtractorsFactory(extractorsFactory)));
+                    new GrowingTsDataSource.Factory(this, growingTsFileState),
+                    new GrowingTsExtractorsFactory(extractorsFactory, growingTsFileState)));
         }
 
         player = playerBuilder.build();
@@ -1442,8 +1445,16 @@ public class PlayerActivity extends Activity {
             player.release();
             player = null;
         }
+        stopGrowingTsFileState();
         titleView.setVisibility(View.GONE);
         updateButtons(false);
+    }
+
+    private void stopGrowingTsFileState() {
+        if (growingTsFileState != null) {
+            growingTsFileState.stop();
+            growingTsFileState = null;
+        }
     }
 
     /**
