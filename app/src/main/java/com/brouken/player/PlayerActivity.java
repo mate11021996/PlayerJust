@@ -1560,18 +1560,30 @@ public class PlayerActivity extends Activity {
                 .toLowerCase(Locale.ROOT);
         String displayName = Utils.getFileName(this, uri);
         String name = displayName == null ? "" : displayName.toLowerCase(Locale.ROOT);
-        boolean isTsFile = path.endsWith(".ts") || name.endsWith(".ts")
-                || "video/mp2t".equalsIgnoreCase(mPrefs.mediaType);
-        if (!isTsFile) return false;
 
         // SAF document IDs often contain the complete relative storage path,
-        // so inspect the decoded URI as well as the display name.
+        // so inspect the decoded URI as well as the display name. Some apps
+        // expose MPEG-TS as "video/mp2ts" and display segmented TS files as
+        // extensionless names such as "part01".
         String identity = (Uri.decode(uri.toString()) + "/" + path + "/" + name)
                 .toLowerCase(Locale.ROOT);
-        return identity.contains("record") || identity.contains("snim")
-                || identity.contains("dvr") || identity.contains("timeshift")
-                || identity.contains("catchup") || identity.contains("catch-up")
-                || identity.contains("archive");
+        boolean isRecordingLocation = identity.contains("record")
+                || identity.contains("snim") || identity.contains("dvr")
+                || identity.contains("timeshift") || identity.contains("catchup")
+                || identity.contains("catch-up") || identity.contains("archive");
+        String mimeType = mPrefs.mediaType == null
+                ? "" : mPrefs.mediaType.toLowerCase(Locale.ROOT);
+        boolean hasTsMimeType = "video/mp2t".equals(mimeType)
+                || "video/mp2ts".equals(mimeType)
+                || "video/mpegts".equals(mimeType)
+                || "application/mp2t".equals(mimeType);
+        boolean hasTsExtension = path.endsWith(".ts") || name.endsWith(".ts");
+        boolean isExtensionlessTsPart = isRecordingLocation
+                && name.matches("part[0-9]+");
+        boolean isTsFile = hasTsExtension || hasTsMimeType || isExtensionlessTsPart;
+        if (!isTsFile) return false;
+
+        return isRecordingLocation;
     }
 
     /**
