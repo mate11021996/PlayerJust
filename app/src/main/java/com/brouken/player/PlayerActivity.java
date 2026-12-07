@@ -82,6 +82,7 @@ import androidx.media3.exoplayer.ExoPlaybackException;
 import androidx.media3.exoplayer.ExoPlayer;
 import androidx.media3.exoplayer.RenderersFactory;
 import androidx.media3.exoplayer.SeekParameters;
+import androidx.media3.exoplayer.source.ProgressiveMediaSource;
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory;
 import androidx.media3.exoplayer.trackselection.DefaultTrackSelector;
 import androidx.media3.extractor.DefaultExtractorsFactory;
@@ -1157,6 +1158,7 @@ public class PlayerActivity extends Activity {
         boolean isNetworkUri = Utils.isSupportedNetworkUri(mPrefs.mediaUri);
         haveMedia = mPrefs.mediaUri != null;
         boolean isLocalGrowingHlsRecording = isLikelyLocalGrowingHlsRecording();
+        boolean isLocalGrowingTsRecording = isLikelyLocalGrowingTsRecording();
 
         if (player != null) {
             player.removeListener(playerListener);
@@ -1246,6 +1248,13 @@ public class PlayerActivity extends Activity {
                             true, true);
             playerBuilder.setMediaSourceFactory(new DefaultMediaSourceFactory(
                     growingDataSourceFactory, extractorsFactory));
+        } else if (haveMedia && isLocalGrowingTsRecording) {
+            // A single TS recording is a progressive file, not an HLS playlist.
+            // Keep its file descriptor open at EOF while the DVR app appends
+            // packets, and republish the duration from newly extracted PTS.
+            playerBuilder.setMediaSourceFactory(new ProgressiveMediaSource.Factory(
+                    new GrowingTsDataSource.Factory(this),
+                    new GrowingTsExtractorsFactory(extractorsFactory)));
         }
 
         player = playerBuilder.build();
@@ -1527,6 +1536,38 @@ public class PlayerActivity extends Activity {
         if (!isHlsPlaylist) return false;
 
         String identity = path + "/" + name;
+        return identity.contains("record") || identity.contains("snim")
+                || identity.contains("dvr") || identity.contains("timeshift")
+                || identity.contains("catchup") || identity.contains("catch-up")
+                || identity.contains("archive");
+    }
+
+    /**
+     * Identifies a local MPEG-TS file stored in a recording folder. Restricting
+     * this path avoids changing ordinary completed VOD files and loose TS
+     * samples that are not being written by a DVR.
+     */
+    private boolean isLikelyLocalGrowingTsRecording() {
+        if (mPrefs == null || mPrefs.mediaUri == null) return false;
+        Uri uri = mPrefs.mediaUri;
+        String scheme = uri.getScheme();
+        if (!"file".equalsIgnoreCase(scheme)
+                && !ContentResolver.SCHEME_CONTENT.equalsIgnoreCase(scheme)) {
+            return false;
+        }
+
+        String path = uri.getPath() == null ? "" : Uri.decode(uri.getPath())
+                .toLowerCase(Locale.ROOT);
+        String displayName = Utils.getFileName(this, uri);
+        String name = displayName == null ? "" : displayName.toLowerCase(Locale.ROOT);
+        boolean isTsFile = path.endsWith(".ts") || name.endsWith(".ts")
+                || "video/mp2t".equalsIgnoreCase(mPrefs.mediaType);
+        if (!isTsFile) return false;
+
+        // SAF document IDs often contain the complete relative storage path,
+        // so inspect the decoded URI as well as the display name.
+        String identity = (Uri.decode(uri.toString()) + "/" + path + "/" + name)
+                .toLowerCase(Locale.ROOT);
         return identity.contains("record") || identity.contains("snim")
                 || identity.contains("dvr") || identity.contains("timeshift")
                 || identity.contains("catchup") || identity.contains("catch-up")
