@@ -75,6 +75,7 @@ import androidx.media3.common.TrackGroup;
 import androidx.media3.common.TrackSelectionOverride;
 import androidx.media3.common.TrackSelectionParameters;
 import androidx.media3.common.Tracks;
+import androidx.media3.datasource.DefaultDataSource;
 import androidx.media3.datasource.DefaultHttpDataSource;
 import androidx.media3.exoplayer.DefaultRenderersFactory;
 import androidx.media3.exoplayer.ExoPlaybackException;
@@ -1155,6 +1156,7 @@ public class PlayerActivity extends Activity {
         catchupRecoveryAttempts = 0;
         boolean isNetworkUri = Utils.isSupportedNetworkUri(mPrefs.mediaUri);
         haveMedia = mPrefs.mediaUri != null;
+        boolean isLocalGrowingHlsRecording = isLikelyLocalGrowingHlsRecording();
 
         if (player != null) {
             player.removeListener(playerListener);
@@ -1235,6 +1237,15 @@ public class PlayerActivity extends Activity {
                 playerBuilder.setMediaSourceFactory(new DefaultMediaSourceFactory(
                         growingDataSourceFactory, extractorsFactory));
             }
+        } else if (haveMedia && isLocalGrowingHlsRecording) {
+            // Local HLS recording playlists can be appended while the recorder
+            // is still writing segments. Re-open the playlist on Media3 tracker
+            // refreshes so its seekable duration grows with the recording.
+            GrowingHlsDataSource.Factory growingDataSourceFactory =
+                    new GrowingHlsDataSource.Factory(new DefaultDataSource.Factory(this),
+                            true, true);
+            playerBuilder.setMediaSourceFactory(new DefaultMediaSourceFactory(
+                    growingDataSourceFactory, extractorsFactory));
         }
 
         player = playerBuilder.build();
@@ -1289,8 +1300,9 @@ public class PlayerActivity extends Activity {
             MediaItem.Builder mediaItemBuilder = new MediaItem.Builder()
                     .setUri(playbackUri)
                     .setMimeType(isPhpTimeshiftUrl() ? MimeTypes.APPLICATION_M3U8 : mPrefs.mediaType);
-            if (isLikelyCatchupUrl()) {
-                // Keep catch-up playback at the beginning of the growing EVENT playlist.
+            if (isLikelyCatchupUrl() || isLocalGrowingHlsRecording) {
+                // Keep catch-up playback and active HLS recordings at the beginning
+                // of their growing EVENT playlist rather than jumping to its live edge.
                 mediaItemBuilder.setLiveConfiguration(new MediaItem.LiveConfiguration.Builder()
                         .setTargetOffsetMs(7L * 24L * 60L * 60L * 1000L)
                         .build());
@@ -1456,26 +1468,35 @@ public class PlayerActivity extends Activity {
         String url = uri.toString().toLowerCase(Locale.ROOT);
         String path = uri.getPath() == null ? "" : uri.getPath().toLowerCase(Locale.ROOT);
 
+        // Recognize common catch-up URL shapes used by Xtream, M3U and Stalker
+        // portal exports. Keep ordinary live links with only real_id untouched.
         if (url.contains("timeshift") || url.contains("catchup")
                 || url.contains("catch-up") || url.contains("archive")
-                || url.contains("playback") || path.contains("/timeshift/")
-                || path.contains("/archive/")) {
+                || url.contains("playback") || url.contains("recording")
+                || path.contains("/timeshift/") || path.contains("/archive/")
+                || path.contains("/catchup/") || path.contains("/catch-up/")
+                || path.contains("/recording/")) {
             return true;
         }
 
         String[] catchupKeys = {"start", "utc", "lutc", "duration",
-                "archive", "timeshift", "catchup", "shift"};
+                "archive", "timeshift", "catchup", "shift", "starttime",
+                "start_time", "archive_date", "recording_start", "playback_start",
+                "begin_time", "end_time"};
         for (String key : catchupKeys) {
-            if (uri.getQueryParameter(key) != null) return true;
+            String value = uri.getQueryParameter(key);
+            if (value != null && !value.isEmpty()) return true;
         }
 
+        // Stalker commonly embeds the original timeshift command inside cmd.
         String command = uri.getQueryParameter("cmd");
         if (command != null) {
             String decodedCommand = command.toLowerCase(Locale.ROOT);
             if (decodedCommand.contains("timeshift") || decodedCommand.contains("archive")
-                    || decodedCommand.contains("catchup") || decodedCommand.contains("utc=")
+                    || decodedCommand.contains("catchup") || decodedCommand.contains("catch-up")
+                    || decodedCommand.contains("recording") || decodedCommand.contains("utc=")
                     || decodedCommand.contains("lutc=") || decodedCommand.contains("start=")
-                    || decodedCommand.contains("duration=")) {
+                    || decodedCommand.contains("starttime=") || decodedCommand.contains("duration=")) {
                 return true;
             }
         }
@@ -1483,6 +1504,32 @@ public class PlayerActivity extends Activity {
         String lastSegment = path.substring(path.lastIndexOf('/') + 1);
         // A standalone real_id is intentionally not treated as catch-up.
         return lastSegment.matches(".*index[-_][0-9]{8,}[-_][0-9]+\\.m3u8");
+    }
+
+    /**
+     * Identifies an HLS playlist stored by an active local recording. This is
+     * deliberately limited to recording-like names so ordinary local VOD
+     * playlists retain their original finite timeline and playback behavior.
+     */
+    private boolean isLikelyLocalGrowingHlsRecording() {
+        if (mPrefs == null || mPrefs.mediaUri == null) return false;
+        Uri uri = mPrefs.mediaUri;
+        String scheme = uri.getScheme();
+        if (!"file".equalsIgnoreCase(scheme) && !"content".equalsIgnoreCase(scheme)) {
+            return false;
+        }
+
+        String path = uri.getPath() == null ? "" : uri.getPath().toLowerCase(Locale.ROOT);
+        String displayName = Utils.getFileName(this, uri);
+        String name = displayName == null ? "" : displayName.toLowerCase(Locale.ROOT);
+        boolean isHlsPlaylist = MimeTypes.APPLICATION_M3U8.equals(mPrefs.mediaType)
+                || path.endsWith(".m3u8") || name.endsWith(".m3u8");
+        if (!isHlsPlaylist) return false;
+
+        String identity = path + "/" + name;
+        return identity.contains("record") || identity.contains("dvr")
+                || identity.contains("timeshift") || identity.contains("catchup")
+                || identity.contains("catch-up") || identity.contains("archive");
     }
 
     /**
