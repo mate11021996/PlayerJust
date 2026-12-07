@@ -92,19 +92,29 @@ final class GrowingTsDataSource implements DataSource {
             return baseDurationUs + (long) addedDurationUs;
         }
 
+        synchronized boolean isBeyondInitialDuration(long requestedTimeUs) {
+            return baseDurationUs != C.TIME_UNSET && requestedTimeUs > baseDurationUs
+                    && currentLength > initialLength && initialLength > 0;
+        }
+
         synchronized SeekPoint getEstimatedSeekPoint(long requestedTimeUs) {
-            if (baseDurationUs == C.TIME_UNSET || initialLength <= 0
-                    || requestedTimeUs <= baseDurationUs
-                    || currentLength <= initialLength) {
+            if (baseDurationUs == C.TIME_UNSET || baseDurationUs <= 0
+                    || initialLength <= 0 || currentLength <= initialLength
+                    || requestedTimeUs <= baseDurationUs) {
                 return null;
             }
-            double extraBytes = (double) (requestedTimeUs - baseDurationUs)
-                    * (double) initialLength / (double) baseDurationUs;
-            long position = initialLength + (long) extraBytes;
+
+            // Start a little before the requested timestamp so the TS parser
+            // has a chance to encounter the preceding PES and video keyframe.
+            // This avoids running TsExtractor's PCR binary search against the
+            // stale file length captured when the recording was first opened.
+            long prerollTimeUs = Math.max(0L, requestedTimeUs - 2_000_000L);
+            double bytesPerUs = (double) initialLength / (double) baseDurationUs;
+            long position = (long) (prerollTimeUs * bytesPerUs);
             long maxPosition = Math.max(0L, currentLength - 188L);
             position = Math.min(position, maxPosition);
             position -= position % 188L;
-            return new SeekPoint(requestedTimeUs, position);
+            return new SeekPoint(prerollTimeUs, position);
         }
 
         synchronized void stop() {
