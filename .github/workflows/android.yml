@@ -2,7 +2,7 @@ name: Android CI
 
 on:
   push:
-    branches: [master]
+    branches: [master, fix/growing-local-ts-recording-timeline]
   pull_request:
     branches: [master]
 

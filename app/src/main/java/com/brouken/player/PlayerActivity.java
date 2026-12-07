@@ -75,12 +75,14 @@ import androidx.media3.common.TrackGroup;
 import androidx.media3.common.TrackSelectionOverride;
 import androidx.media3.common.TrackSelectionParameters;
 import androidx.media3.common.Tracks;
+import androidx.media3.datasource.DefaultDataSource;
 import androidx.media3.datasource.DefaultHttpDataSource;
 import androidx.media3.exoplayer.DefaultRenderersFactory;
 import androidx.media3.exoplayer.ExoPlaybackException;
 import androidx.media3.exoplayer.ExoPlayer;
 import androidx.media3.exoplayer.RenderersFactory;
 import androidx.media3.exoplayer.SeekParameters;
+import androidx.media3.exoplayer.source.ProgressiveMediaSource;
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory;
 import androidx.media3.exoplayer.trackselection.DefaultTrackSelector;
 import androidx.media3.extractor.DefaultExtractorsFactory;
@@ -122,6 +124,7 @@ public class PlayerActivity extends Activity {
 
     public CustomPlayerView playerView;
     public static ExoPlayer player;
+    private GrowingTsDataSource.FileState growingTsFileState;
     private YouTubeOverlay youTubeOverlay;
 
     private Object mPictureInPictureParamsBuilder;
@@ -165,6 +168,9 @@ public class PlayerActivity extends Activity {
     private ImageButton exoSettings;
     private ImageButton exoPlayPause;
     private ProgressBar loadingProgressBar;
+    // Black screen used only when a growing catch-up HLS stream reaches its current edge.
+    private View catchupEdgeBlackout;
+    private boolean growingCatchupHls;
     private PlayerControlView controlView;
     private CustomDefaultTimeBar timeBar;
 
@@ -325,6 +331,15 @@ public class PlayerActivity extends Activity {
         playerView = findViewById(R.id.video_view);
         exoPlayPause = findViewById(R.id.exo_play_pause);
         loadingProgressBar = findViewById(R.id.loading);
+        // Keep the blackout inside PlayerView's overlay layer so playback controls remain usable.
+        FrameLayout playerOverlay = playerView.getOverlayFrameLayout();
+        if (playerOverlay != null) {
+            catchupEdgeBlackout = new View(this);
+            catchupEdgeBlackout.setBackgroundColor(Color.BLACK);
+            catchupEdgeBlackout.setVisibility(View.GONE);
+            playerOverlay.addView(catchupEdgeBlackout, new FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        }
 
         playerView.setShowNextButton(false);
         playerView.setShowPreviousButton(false);
@@ -876,8 +891,13 @@ public class PlayerActivity extends Activity {
                     long seekMax = player.getDuration();
                     if (seekMax != C.TIME_UNSET && seekTo > seekMax)
                         seekTo = seekMax;
+                    // Keep the user's 10-second forward step exact for catch-up too.
+                    // If the target is beyond the currently published HLS edge, the
+                    // growing catch-up edge handler shows black and waits for new media.
                     player.setSeekParameters(SeekParameters.EXACT);
-                    player.seekTo(seekTo);
+                    if (seekTo > pos + 250L) {
+                        player.seekTo(seekTo);
+                    }
                     final String message = Utils.formatMilisSign(seekTo - playerView.keySeekStart) + "\n" + Utils.formatMilis(seekTo);
                     playerView.setCustomErrorMessage(message);
                     return true;
@@ -1152,9 +1172,19 @@ public class PlayerActivity extends Activity {
     }
 
     public void initializePlayer() {
+        stopGrowingTsFileState();
         catchupRecoveryAttempts = 0;
         boolean isNetworkUri = Utils.isSupportedNetworkUri(mPrefs.mediaUri);
         haveMedia = mPrefs.mediaUri != null;
+        boolean isLocalGrowingHlsRecording = isLikelyLocalGrowingHlsRecording();
+        boolean isLocalGrowingTsRecording = isLikelyLocalGrowingTsRecording();
+        growingCatchupHls = isNetworkUri && isLikelyCatchupUrl()
+                && (isPhpTimeshiftUrl()
+                    || MimeTypes.APPLICATION_M3U8.equals(mPrefs.mediaType)
+                    || (mPrefs.mediaUri.getPath() != null
+                        && mPrefs.mediaUri.getPath().toLowerCase(Locale.ROOT).endsWith(".m3u8"))
+                    || isLikelyStalkerHlsUrl());
+        if (catchupEdgeBlackout != null) catchupEdgeBlackout.setVisibility(View.GONE);
 
         if (player != null) {
             player.removeListener(playerListener);
@@ -1235,6 +1265,23 @@ public class PlayerActivity extends Activity {
                 playerBuilder.setMediaSourceFactory(new DefaultMediaSourceFactory(
                         growingDataSourceFactory, extractorsFactory));
             }
+        } else if (haveMedia && isLocalGrowingHlsRecording) {
+            // Local HLS recording playlists can be appended while the recorder
+            // is still writing segments. Re-open the playlist on Media3 tracker
+            // refreshes so its seekable duration grows with the recording.
+            GrowingHlsDataSource.Factory growingDataSourceFactory =
+                    new GrowingHlsDataSource.Factory(new DefaultDataSource.Factory(this),
+                            true, true);
+            playerBuilder.setMediaSourceFactory(new DefaultMediaSourceFactory(
+                    growingDataSourceFactory, extractorsFactory));
+        } else if (haveMedia && isLocalGrowingTsRecording) {
+            // A single TS recording is a progressive file, not an HLS playlist.
+            // Watch the document size independently of playback position so the
+            // seekable duration grows while the user is still watching its start.
+            growingTsFileState = new GrowingTsDataSource.FileState(this);
+            playerBuilder.setMediaSourceFactory(new ProgressiveMediaSource.Factory(
+                    new GrowingTsDataSource.Factory(this, growingTsFileState),
+                    new GrowingTsExtractorsFactory(extractorsFactory, growingTsFileState)));
         }
 
         player = playerBuilder.build();
@@ -1289,8 +1336,9 @@ public class PlayerActivity extends Activity {
             MediaItem.Builder mediaItemBuilder = new MediaItem.Builder()
                     .setUri(playbackUri)
                     .setMimeType(isPhpTimeshiftUrl() ? MimeTypes.APPLICATION_M3U8 : mPrefs.mediaType);
-            if (isLikelyCatchupUrl()) {
-                // Keep catch-up playback at the beginning of the growing EVENT playlist.
+            if (isLikelyCatchupUrl() || isLocalGrowingHlsRecording) {
+                // Keep catch-up playback and active HLS recordings at the beginning
+                // of their growing EVENT playlist rather than jumping to its live edge.
                 mediaItemBuilder.setLiveConfiguration(new MediaItem.LiveConfiguration.Builder()
                         .setTargetOffsetMs(7L * 24L * 60L * 60L * 1000L)
                         .build());
@@ -1421,8 +1469,16 @@ public class PlayerActivity extends Activity {
             player.release();
             player = null;
         }
+        stopGrowingTsFileState();
         titleView.setVisibility(View.GONE);
         updateButtons(false);
+    }
+
+    private void stopGrowingTsFileState() {
+        if (growingTsFileState != null) {
+            growingTsFileState.stop();
+            growingTsFileState = null;
+        }
     }
 
     /**
@@ -1456,26 +1512,35 @@ public class PlayerActivity extends Activity {
         String url = uri.toString().toLowerCase(Locale.ROOT);
         String path = uri.getPath() == null ? "" : uri.getPath().toLowerCase(Locale.ROOT);
 
+        // Recognize common catch-up URL shapes used by Xtream, M3U and Stalker
+        // portal exports. Keep ordinary live links with only real_id untouched.
         if (url.contains("timeshift") || url.contains("catchup")
                 || url.contains("catch-up") || url.contains("archive")
-                || url.contains("playback") || path.contains("/timeshift/")
-                || path.contains("/archive/")) {
+                || url.contains("playback") || url.contains("recording")
+                || path.contains("/timeshift/") || path.contains("/archive/")
+                || path.contains("/catchup/") || path.contains("/catch-up/")
+                || path.contains("/recording/")) {
             return true;
         }
 
         String[] catchupKeys = {"start", "utc", "lutc", "duration",
-                "archive", "timeshift", "catchup", "shift"};
+                "archive", "timeshift", "catchup", "shift", "starttime",
+                "start_time", "archive_date", "recording_start", "playback_start",
+                "begin_time", "end_time"};
         for (String key : catchupKeys) {
-            if (uri.getQueryParameter(key) != null) return true;
+            String value = uri.getQueryParameter(key);
+            if (value != null && !value.isEmpty()) return true;
         }
 
+        // Stalker commonly embeds the original timeshift command inside cmd.
         String command = uri.getQueryParameter("cmd");
         if (command != null) {
             String decodedCommand = command.toLowerCase(Locale.ROOT);
             if (decodedCommand.contains("timeshift") || decodedCommand.contains("archive")
-                    || decodedCommand.contains("catchup") || decodedCommand.contains("utc=")
+                    || decodedCommand.contains("catchup") || decodedCommand.contains("catch-up")
+                    || decodedCommand.contains("recording") || decodedCommand.contains("utc=")
                     || decodedCommand.contains("lutc=") || decodedCommand.contains("start=")
-                    || decodedCommand.contains("duration=")) {
+                    || decodedCommand.contains("starttime=") || decodedCommand.contains("duration=")) {
                 return true;
             }
         }
@@ -1483,6 +1548,81 @@ public class PlayerActivity extends Activity {
         String lastSegment = path.substring(path.lastIndexOf('/') + 1);
         // A standalone real_id is intentionally not treated as catch-up.
         return lastSegment.matches(".*index[-_][0-9]{8,}[-_][0-9]+\\.m3u8");
+    }
+
+    /**
+     * Identifies an HLS playlist stored by an active local recording. This is
+     * deliberately limited to recording-like names so ordinary local VOD
+     * playlists retain their original finite timeline and playback behavior.
+     */
+    private boolean isLikelyLocalGrowingHlsRecording() {
+        if (mPrefs == null || mPrefs.mediaUri == null) return false;
+        Uri uri = mPrefs.mediaUri;
+        String scheme = uri.getScheme();
+        if (!"file".equalsIgnoreCase(scheme) && !"content".equalsIgnoreCase(scheme)) {
+            return false;
+        }
+
+        String path = uri.getPath() == null ? "" : uri.getPath().toLowerCase(Locale.ROOT);
+        String displayName = Utils.getFileName(this, uri);
+        String name = displayName == null ? "" : displayName.toLowerCase(Locale.ROOT);
+        boolean isHlsPlaylist = MimeTypes.APPLICATION_M3U8.equals(mPrefs.mediaType)
+                || path.endsWith(".m3u8") || name.endsWith(".m3u8");
+        if (!isHlsPlaylist) return false;
+
+        String identity = path + "/" + name;
+        return identity.contains("record") || identity.contains("snim")
+                || identity.contains("dvr") || identity.contains("timeshift")
+                || identity.contains("catchup") || identity.contains("catch-up")
+                || identity.contains("archive");
+    }
+
+    /**
+     * Identifies a local MPEG-TS file stored in a recording folder. Restricting
+     * this path avoids changing ordinary completed VOD files and loose TS
+     * samples that are not being written by a DVR.
+     */
+    private boolean isLikelyLocalGrowingTsRecording() {
+        if (mPrefs == null || mPrefs.mediaUri == null) return false;
+        Uri uri = mPrefs.mediaUri;
+        String scheme = uri.getScheme();
+        if (!"file".equalsIgnoreCase(scheme)
+                && !ContentResolver.SCHEME_CONTENT.equalsIgnoreCase(scheme)) {
+            return false;
+        }
+
+        String path = uri.getPath() == null ? "" : Uri.decode(uri.getPath())
+                .toLowerCase(Locale.ROOT);
+        String displayName = Utils.getFileName(this, uri);
+        String name = displayName == null ? "" : displayName.toLowerCase(Locale.ROOT);
+
+        // SAF document IDs may expose the complete relative path, but some
+        // file managers return an opaque media URI that hides the parent folder.
+        // Include the granted scope URI when available and recognize OTT
+        // Navigator's part01/part02 files by their display name as a fallback.
+        String scopeIdentity = mPrefs.scopeUri == null
+                ? "" : Uri.decode(mPrefs.scopeUri.toString());
+        String identity = (Uri.decode(uri.toString()) + "/" + path + "/" + name
+                + "/" + scopeIdentity).toLowerCase(Locale.ROOT);
+        boolean isRecordingLocation = identity.contains("record")
+                || identity.contains("snim") || identity.contains("dvr")
+                || identity.contains("timeshift") || identity.contains("catchup")
+                || identity.contains("catch-up") || identity.contains("archive");
+        String mimeType = mPrefs.mediaType == null
+                ? "" : mPrefs.mediaType.toLowerCase(Locale.ROOT);
+        boolean hasTsMimeType = "video/mp2t".equals(mimeType)
+                || "video/mp2ts".equals(mimeType)
+                || "video/mpegts".equals(mimeType)
+                || "application/mp2t".equals(mimeType);
+        boolean hasTsExtension = path.endsWith(".ts") || name.endsWith(".ts");
+        // OTT Navigator can expose its active recording as a single extensionless
+        // file named part01. The SAF URI may not reveal the recordings folder.
+        boolean isOttNavigatorPart = name.matches("part[0-9]+")
+                || name.matches("part[0-9]+[.]ts");
+        boolean isTsFile = hasTsExtension || hasTsMimeType || isOttNavigatorPart;
+        if (!isTsFile) return false;
+
+        return isRecordingLocation || isOttNavigatorPart;
     }
 
     /**
@@ -1555,9 +1695,13 @@ public class PlayerActivity extends Activity {
         @SuppressLint("SourceLockedOrientationActivity")
         @Override
         public void onPlaybackStateChanged(int state) {
-            // Clear the buffering overlay whenever Media3 becomes ready again.
-            // This also restores the Play/Pause control after catch-up HLS recovery.
-            if (state == Player.STATE_READY) {
+            // At the moving edge of catch-up, show black instead of a loading spinner.
+            // Keep the player alive and let Media3 resume when the next HLS segment arrives.
+            if (state == Player.STATE_BUFFERING && isAtGrowingCatchupEdge()) {
+                if (catchupEdgeBlackout != null) catchupEdgeBlackout.setVisibility(View.VISIBLE);
+                updateLoading(false);
+            } else if (state == Player.STATE_READY) {
+                if (catchupEdgeBlackout != null) catchupEdgeBlackout.setVisibility(View.GONE);
                 updateLoading(false);
             }
 
@@ -2067,8 +2211,31 @@ public class PlayerActivity extends Activity {
         snackbar.show();
     }
 
+    private long keepCatchupSeekInsideBuffer(long requestedPositionMs) {
+        if (player == null || requestedPositionMs <= player.getCurrentPosition()) {
+            return requestedPositionMs;
+        }
+        long bufferedPositionMs = player.getBufferedPosition();
+        if (bufferedPositionMs == C.TIME_UNSET
+                || bufferedPositionMs == C.TIME_END_OF_SOURCE) {
+            return requestedPositionMs;
+        }
+
+        // Keep a small safety margin before the last fully buffered sample.
+        // If there is not enough forward buffer, stay at the current position
+        // and let playback advance naturally while the playlist refreshes.
+        final long safetyMarginMs = 3_000L;
+        long safeForwardLimitMs = Math.max(player.getCurrentPosition(),
+                bufferedPositionMs - safetyMarginMs);
+        return Math.min(requestedPositionMs, safeForwardLimitMs);
+    }
+
     void reportScrubbing(long position) {
-        final long diff = position - scrubbingStart;
+        long safePosition = position;
+        if (player != null && isLikelyCatchupUrl() && player.isCurrentWindowLive()) {
+            safePosition = keepCatchupSeekInsideBuffer(position);
+        }
+        final long diff = safePosition - scrubbingStart;
         if (Math.abs(diff) > 1000) {
             scrubbingNoticeable = true;
         }
@@ -2078,8 +2245,9 @@ public class PlayerActivity extends Activity {
         }
         if (frameRendered) {
             frameRendered = false;
-            if (player != null) {
-                player.seekTo(position);
+            if (player != null
+                    && Math.abs(safePosition - player.getCurrentPosition()) > 250L) {
+                player.seekTo(safePosition);
             }
         }
     }
@@ -2224,6 +2392,20 @@ public class PlayerActivity extends Activity {
             // Keep controller UI visible - alternative to resetHideCallbacks()
             playerView.setControllerShowTimeoutMs(PlayerActivity.CONTROLLER_TIMEOUT);
         }
+    }
+
+    private boolean isAtGrowingCatchupEdge() {
+        if (!growingCatchupHls || videoLoading || player == null
+                || !player.getPlayWhenReady()) {
+            return false;
+        }
+        long bufferedPositionMs = player.getBufferedPosition();
+        if (bufferedPositionMs == C.TIME_UNSET || bufferedPositionMs == C.TIME_END_OF_SOURCE) {
+            return false;
+        }
+        // Only switch to black after playback has reached the available edge,
+        // not during initial startup or an ordinary mid-stream network stall.
+        return bufferedPositionMs <= player.getCurrentPosition() + 1_000L;
     }
 
     private void updateLoading(final boolean enableLoading) {
