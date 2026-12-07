@@ -1527,9 +1527,10 @@ public class PlayerActivity extends Activity {
         if (!isHlsPlaylist) return false;
 
         String identity = path + "/" + name;
-        return identity.contains("record") || identity.contains("dvr")
-                || identity.contains("timeshift") || identity.contains("catchup")
-                || identity.contains("catch-up") || identity.contains("archive");
+        return identity.contains("record") || identity.contains("snim")
+                || identity.contains("dvr") || identity.contains("timeshift")
+                || identity.contains("catchup") || identity.contains("catch-up")
+                || identity.contains("archive");
     }
 
     /**
