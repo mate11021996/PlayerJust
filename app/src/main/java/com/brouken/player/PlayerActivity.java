@@ -1561,12 +1561,14 @@ public class PlayerActivity extends Activity {
         String displayName = Utils.getFileName(this, uri);
         String name = displayName == null ? "" : displayName.toLowerCase(Locale.ROOT);
 
-        // SAF document IDs often contain the complete relative storage path,
-        // so inspect the decoded URI as well as the display name. Some apps
-        // expose MPEG-TS as "video/mp2ts" and display segmented TS files as
-        // extensionless names such as "part01".
-        String identity = (Uri.decode(uri.toString()) + "/" + path + "/" + name)
-                .toLowerCase(Locale.ROOT);
+        // SAF document IDs may expose the complete relative path, but some
+        // file managers return an opaque media URI that hides the parent folder.
+        // Include the granted scope URI when available and recognize OTT
+        // Navigator's part01/part02 files by their display name as a fallback.
+        String scopeIdentity = mPrefs.scopeUri == null
+                ? "" : Uri.decode(mPrefs.scopeUri.toString());
+        String identity = (Uri.decode(uri.toString()) + "/" + path + "/" + name
+                + "/" + scopeIdentity).toLowerCase(Locale.ROOT);
         boolean isRecordingLocation = identity.contains("record")
                 || identity.contains("snim") || identity.contains("dvr")
                 || identity.contains("timeshift") || identity.contains("catchup")
@@ -1578,12 +1580,13 @@ public class PlayerActivity extends Activity {
                 || "video/mpegts".equals(mimeType)
                 || "application/mp2t".equals(mimeType);
         boolean hasTsExtension = path.endsWith(".ts") || name.endsWith(".ts");
-        boolean isExtensionlessTsPart = isRecordingLocation
-                && name.matches("part[0-9]+");
-        boolean isTsFile = hasTsExtension || hasTsMimeType || isExtensionlessTsPart;
+        // OTT Navigator can expose its active recording as a single extensionless
+        // file named part01. The SAF URI may not reveal the recordings folder.
+        boolean isOttNavigatorPart = name.matches("part[0-9]+(?:\\\\.ts)?");
+        boolean isTsFile = hasTsExtension || hasTsMimeType || isOttNavigatorPart;
         if (!isTsFile) return false;
 
-        return isRecordingLocation;
+        return isRecordingLocation || isOttNavigatorPart;
     }
 
     /**
