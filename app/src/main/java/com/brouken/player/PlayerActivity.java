@@ -1582,7 +1582,8 @@ public class PlayerActivity extends Activity {
         boolean hasTsExtension = path.endsWith(".ts") || name.endsWith(".ts");
         // OTT Navigator can expose its active recording as a single extensionless
         // file named part01. The SAF URI may not reveal the recordings folder.
-        boolean isOttNavigatorPart = name.matches("part[0-9]+(?:\\\\.ts)?");
+        boolean isOttNavigatorPart = name.matches("part[0-9]+")
+                || name.matches("part[0-9]+[.]ts");
         boolean isTsFile = hasTsExtension || hasTsMimeType || isOttNavigatorPart;
         if (!isTsFile) return false;
 
