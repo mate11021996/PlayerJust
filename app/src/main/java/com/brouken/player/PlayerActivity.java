@@ -891,15 +891,10 @@ public class PlayerActivity extends Activity {
                     long seekMax = player.getDuration();
                     if (seekMax != C.TIME_UNSET && seekTo > seekMax)
                         seekTo = seekMax;
-                    boolean catchupLive = isLikelyCatchupUrl() && player.isCurrentWindowLive();
-                    if (catchupLive) {
-                        // Stay inside already-buffered HLS media near the moving
-                        // catch-up edge instead of seeking into a segment that is
-                        // not ready yet and triggering a short rebuffer.
-                        seekTo = keepCatchupSeekInsideBuffer(seekTo);
-                    }
-                    player.setSeekParameters(catchupLive
-                            ? SeekParameters.CLOSEST_SYNC : SeekParameters.EXACT);
+                    // Keep the user's 10-second forward step exact for catch-up too.
+                    // If the target is beyond the currently published HLS edge, the
+                    // growing catch-up edge handler shows black and waits for new media.
+                    player.setSeekParameters(SeekParameters.EXACT);
                     if (seekTo > pos + 250L) {
                         player.seekTo(seekTo);
                     }
