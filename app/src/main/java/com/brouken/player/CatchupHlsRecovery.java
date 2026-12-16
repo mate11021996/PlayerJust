@@ -31,6 +31,8 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.lang.ref.WeakReference;
+import java.lang.reflect.InvocationTargetException;
+import java.lang.reflect.Proxy;
 
 /**
  * Keeps HLS manifests and media segments resilient to short IPTV transport failures.
@@ -66,13 +68,26 @@ final class CatchupHlsRecovery {
         if (enable404Recovery) {
             factory.setPlaylistTrackerFactory(
                     (dataSourceFactory, loadErrorHandlingPolicy, playlistParserFactory, cmcdConfiguration) -> {
-                        HlsPlaylistTracker tracker = DefaultHlsPlaylistTracker.FACTORY.createTracker(
+                        HlsPlaylistTracker delegate = DefaultHlsPlaylistTracker.FACTORY.createTracker(
                                 dataSourceFactory,
                                 loadErrorHandlingPolicy,
                                 playlistParserFactory,
                                 cmcdConfiguration);
-                        controller.setTracker(tracker);
-                        return tracker;
+                        HlsPlaylistTracker lifecycleAwareTracker = (HlsPlaylistTracker) Proxy.newProxyInstance(
+                                HlsPlaylistTracker.class.getClassLoader(),
+                                new Class<?>[] {HlsPlaylistTracker.class},
+                                (proxy, method, args) -> {
+                                    if ("stop".equals(method.getName())) {
+                                        controller.stopBackgroundPlaylistRefresh();
+                                    }
+                                    try {
+                                        return method.invoke(delegate, args);
+                                    } catch (InvocationTargetException invocationError) {
+                                        throw invocationError.getCause();
+                                    }
+                                });
+                        controller.setTracker(lifecycleAwareTracker);
+                        return lifecycleAwareTracker;
                     });
         }
         return factory;
@@ -212,6 +227,16 @@ final class CatchupHlsRecovery {
                 trackerHandler.postDelayed(runnable, BACKGROUND_REFRESH_INITIAL_DELAY_MS);
                 Log.i(TAG, "Started background catch-up playlist refresh every "
                         + BACKGROUND_REFRESH_INTERVAL_MS + " ms");
+            }
+        }
+
+        private void stopBackgroundPlaylistRefresh() {
+            Handler handler = trackerHandler;
+            BackgroundPlaylistRefreshRunnable runnable = backgroundRefreshRunnable;
+            backgroundRefreshRunnable = null;
+            if (handler != null && runnable != null) {
+                handler.removeCallbacks(runnable);
+                Log.i(TAG, "Stopped background catch-up playlist refresh");
             }
         }
 
