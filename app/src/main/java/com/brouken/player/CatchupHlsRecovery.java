@@ -195,6 +195,7 @@ final class CatchupHlsRecovery {
         private volatile boolean trackerStopped;
         private volatile long lastPlaylistResponseElapsedMs;
         private volatile long lastRefreshRequestElapsedMs;
+        private volatile long lastRecoveryCallbackElapsedMs;
         private volatile DataSource.Factory playlistDataSourceFactory;
         private volatile DataSpec activePlaylistDataSpec;
         private volatile Uri activePlaylistRequestUri;
@@ -275,7 +276,13 @@ final class CatchupHlsRecovery {
             long lastResponseMs = lastPlaylistResponseElapsedMs;
             if (lastResponseMs > 0L && nowMs - lastResponseMs >= 15000L) {
                 Log.w(TAG, "No valid catch-up HLS playlist response for "
-                        + (nowMs - lastResponseMs) + " ms; requesting Media3 tracker refresh");
+                        + (nowMs - lastResponseMs) + " ms; requesting playback recovery");
+                long previousCallbackMs = lastRecoveryCallbackElapsedMs;
+                if (trackerStoppedCallback != null && trackerHandler != null
+                        && (previousCallbackMs == 0L || nowMs - previousCallbackMs >= 15000L)) {
+                    lastRecoveryCallbackElapsedMs = nowMs;
+                    trackerHandler.post(trackerStoppedCallback);
+                }
             }
             try {
                 // Use the original URI registered by Media3, not the redirect target.
@@ -508,6 +515,7 @@ final class CatchupHlsRecovery {
             this.trackerStopped = false;
             this.lastPlaylistResponseElapsedMs = 0L;
             this.lastRefreshRequestElapsedMs = 0L;
+            this.lastRecoveryCallbackElapsedMs = 0L;
             this.tracker = tracker;
             Looper looper = Looper.myLooper();
             if (looper == null) looper = Looper.getMainLooper();
