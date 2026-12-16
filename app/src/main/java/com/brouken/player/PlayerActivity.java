@@ -143,6 +143,7 @@ public class PlayerActivity extends Activity {
     private boolean catchupHlsPlayback;
     private boolean catchupHlsReachedReady;
     private boolean catchupRecoveryScheduled;
+    private long catchupPlaybackGeneration;
     private long catchupHlsLastPositionMs = C.TIME_UNSET;
     private long catchupHlsLastProgressElapsedMs = C.TIME_UNSET;
     public static boolean controllerVisible;
@@ -1165,6 +1166,7 @@ public class PlayerActivity extends Activity {
     }
 
     public void initializePlayer() {
+        catchupPlaybackGeneration++;
         stopCatchupHlsWatchdog();
         catchupHlsPlayback = false;
         catchupRecoveryScheduled = false;
@@ -1259,10 +1261,13 @@ public class PlayerActivity extends Activity {
                 // network HLS streams. Catch-up HLS additionally refreshes its playlist
                 // proactively in the background. MPEG-TS and other non-HLS sources are
                 // untouched.
+                final long trackerCallbackGeneration = catchupPlaybackGeneration;
                 playerBuilder.setMediaSourceFactory(
                         CatchupHlsRecovery.createFactory(
                                 growingDataSourceFactory, true, catchupHlsSource,
-                                catchupHlsSource ? this::onCatchupHlsTrackerStopped : null));
+                                catchupHlsSource
+                                        ? () -> onCatchupHlsTrackerStopped(trackerCallbackGeneration)
+                                        : null));
             } else {
                 playerBuilder.setMediaSourceFactory(new DefaultMediaSourceFactory(
                         growingDataSourceFactory, extractorsFactory));
@@ -1436,6 +1441,7 @@ public class PlayerActivity extends Activity {
     }
 
     public void releasePlayer(boolean save) {
+        catchupPlaybackGeneration++;
         stopCatchupHlsWatchdog();
         catchupHlsPlayback = false;
         if (save) {
@@ -1739,13 +1745,15 @@ public class PlayerActivity extends Activity {
      * Catch-up item is still actively selected, however, rebuild it after a
      * short grace period instead of waiting for the forward buffer to run dry.
      */
-    private void onCatchupHlsTrackerStopped() {
-        if (!alive || !catchupHlsPlayback || player == null || playerView == null
+    private void onCatchupHlsTrackerStopped(long trackerCallbackGeneration) {
+        if (trackerCallbackGeneration != catchupPlaybackGeneration
+                || !alive || !catchupHlsPlayback || player == null || playerView == null
                 || !player.getPlayWhenReady() || catchupRecoveryScheduled) {
             return;
         }
         playerView.postDelayed(() -> {
-            if (!alive || !catchupHlsPlayback || player == null || playerView == null
+            if (trackerCallbackGeneration != catchupPlaybackGeneration
+                    || !alive || !catchupHlsPlayback || player == null || playerView == null
                     || !player.getPlayWhenReady() || catchupRecoveryScheduled) {
                 return;
             }
