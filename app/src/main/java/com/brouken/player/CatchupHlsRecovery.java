@@ -75,12 +75,13 @@ final class CatchupHlsRecovery {
                                 loadErrorHandlingPolicy,
                                 playlistParserFactory,
                                 cmcdConfiguration);
+                        Object trackerToken = new Object();
                         HlsPlaylistTracker lifecycleAwareTracker = (HlsPlaylistTracker) Proxy.newProxyInstance(
                                 HlsPlaylistTracker.class.getClassLoader(),
                                 new Class<?>[] {HlsPlaylistTracker.class},
                                 (proxy, method, args) -> {
                                     if ("stop".equals(method.getName())) {
-                                        controller.onTrackerStopped();
+                                        controller.onTrackerStopped(trackerToken);
                                     }
                                     try {
                                         return method.invoke(delegate, args);
@@ -88,7 +89,7 @@ final class CatchupHlsRecovery {
                                         throw invocationError.getCause();
                                     }
                                 });
-                        controller.setTracker(lifecycleAwareTracker);
+                        controller.setTracker(lifecycleAwareTracker, trackerToken);
                         return lifecycleAwareTracker;
                     });
         }
@@ -189,6 +190,7 @@ final class CatchupHlsRecovery {
         private final Runnable trackerStoppedCallback;
         private volatile BackgroundPlaylistRefreshRunnable backgroundRefreshRunnable;
         private volatile HlsPlaylistTracker tracker;
+        private volatile Object trackerToken;
         private volatile Handler trackerHandler;
         private volatile boolean trackerStopped;
         private volatile long lastPlaylistResponseElapsedMs;
@@ -237,10 +239,16 @@ final class CatchupHlsRecovery {
             }
         }
 
-        private void onTrackerStopped() {
+        private void onTrackerStopped(Object stoppedTrackerToken) {
+            // A superseded media source may be released after a newer tracker has
+            // already been installed. Never let the old source stop the new loop.
+            if (trackerToken != stoppedTrackerToken) {
+                Log.d(TAG, "Ignoring stop from a superseded HLS playlist tracker");
+                return;
+            }
             trackerStopped = true;
             stopBackgroundPlaylistRefresh();
-            Log.w(TAG, "Media3 stopped the HLS playlist tracker");
+            Log.w(TAG, "Media3 stopped the active HLS playlist tracker");
             if (trackerStoppedCallback != null && trackerHandler != null) {
                 trackerHandler.post(trackerStoppedCallback);
             }
@@ -495,7 +503,8 @@ final class CatchupHlsRecovery {
             return snapshot == null ? playlistVersion : snapshot.version;
         }
 
-        void setTracker(HlsPlaylistTracker tracker) {
+        void setTracker(HlsPlaylistTracker tracker, Object trackerToken) {
+            this.trackerToken = trackerToken;
             this.trackerStopped = false;
             this.lastPlaylistResponseElapsedMs = 0L;
             this.lastRefreshRequestElapsedMs = 0L;
