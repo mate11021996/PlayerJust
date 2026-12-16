@@ -76,6 +76,7 @@ import androidx.media3.common.TrackSelectionOverride;
 import androidx.media3.common.TrackSelectionParameters;
 import androidx.media3.common.Tracks;
 import androidx.media3.datasource.DefaultHttpDataSource;
+import androidx.media3.exoplayer.DefaultLoadControl;
 import androidx.media3.exoplayer.DefaultRenderersFactory;
 import androidx.media3.exoplayer.ExoPlaybackException;
 import androidx.media3.exoplayer.ExoPlayer;
@@ -1226,11 +1227,25 @@ public class PlayerActivity extends Activity {
             boolean isHlsSource = isLikelyStalkerHlsUrl()
                     || MimeTypes.APPLICATION_M3U8.equals(mPrefs.mediaType)
                     || (mediaPath != null && mediaPath.toLowerCase(Locale.ROOT).endsWith(".m3u8"));
-            if (isHlsSource && (isLikelyCatchupUrl() || isLikelyStalkerHlsUrl())) {
-                // Catch-up HLS gets a tracker-aware 404 retry path. Non-HLS
-                // timeshift streams and other network media keep the normal factory.
+            if (isHlsSource) {
+                boolean catchupHlsSource = isLikelyCatchupUrl();
+                if (catchupHlsSource) {
+                    // Keep a one-minute forward reserve and allow it to grow to two
+                    // minutes. Media3 still downloads through its normal HLS loader;
+                    // there is no duplicate prefetch connection to the IPTV server.
+                    DefaultLoadControl catchupLoadControl = new DefaultLoadControl.Builder()
+                            .setBufferDurationsMs(60_000, 120_000, 4_000, 8_000)
+                            .build();
+                    playerBuilder.setLoadControl(catchupLoadControl);
+                }
+
+                // Keep HLS segment recovery below Media3's source/player layer for all
+                // network HLS streams. Catch-up HLS additionally refreshes its playlist
+                // proactively in the background. MPEG-TS and other non-HLS sources are
+                // untouched.
                 playerBuilder.setMediaSourceFactory(
-                        CatchupHlsRecovery.createFactory(growingDataSourceFactory, true));
+                        CatchupHlsRecovery.createFactory(
+                                growingDataSourceFactory, true, catchupHlsSource));
             } else {
                 playerBuilder.setMediaSourceFactory(new DefaultMediaSourceFactory(
                         growingDataSourceFactory, extractorsFactory));
