@@ -196,6 +196,7 @@ final class CatchupHlsRecovery {
         private volatile long lastPlaylistResponseElapsedMs;
         private volatile long lastRefreshRequestElapsedMs;
         private volatile long lastRecoveryCallbackElapsedMs;
+        private volatile boolean lastPlaylistEnded;
         private volatile DataSource.Factory playlistDataSourceFactory;
         private volatile DataSpec activePlaylistDataSpec;
         private volatile Uri activePlaylistRequestUri;
@@ -250,7 +251,7 @@ final class CatchupHlsRecovery {
             trackerStopped = true;
             stopBackgroundPlaylistRefresh();
             Log.w(TAG, "Media3 stopped the active HLS playlist tracker");
-            if (trackerStoppedCallback != null && trackerHandler != null) {
+            if (!lastPlaylistEnded && trackerStoppedCallback != null && trackerHandler != null) {
                 trackerHandler.post(trackerStoppedCallback);
             }
         }
@@ -274,7 +275,7 @@ final class CatchupHlsRecovery {
             if (previousRequestMs > 0L && nowMs - previousRequestMs < 4000L) return;
             lastRefreshRequestElapsedMs = nowMs;
             long lastResponseMs = lastPlaylistResponseElapsedMs;
-            if (lastResponseMs > 0L && nowMs - lastResponseMs >= 15000L) {
+            if (!lastPlaylistEnded && lastResponseMs > 0L && nowMs - lastResponseMs >= 15000L) {
                 Log.w(TAG, "No valid catch-up HLS playlist response for "
                         + (nowMs - lastResponseMs) + " ms; requesting playback recovery");
                 long previousCallbackMs = lastRecoveryCallbackElapsedMs;
@@ -358,6 +359,7 @@ final class CatchupHlsRecovery {
 
             String key = uri.toString();
             playlistVersion++;
+            lastPlaylistEnded = body.contains("#EXT-X-ENDLIST");
             lastPlaylistResponseElapsedMs = android.os.SystemClock.elapsedRealtime();
             playlistSnapshots.put(key, new PlaylistSnapshot(playlistVersion, segments));
             activePlaylistUri = uri;
@@ -516,6 +518,7 @@ final class CatchupHlsRecovery {
             this.lastPlaylistResponseElapsedMs = 0L;
             this.lastRefreshRequestElapsedMs = 0L;
             this.lastRecoveryCallbackElapsedMs = 0L;
+            this.lastPlaylistEnded = false;
             this.tracker = tracker;
             Looper looper = Looper.myLooper();
             if (looper == null) looper = Looper.getMainLooper();
