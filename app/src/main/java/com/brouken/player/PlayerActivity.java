@@ -31,6 +31,9 @@ import android.media.audiofx.LoudnessEnhancer;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
+import android.os.Handler;
+import android.os.Looper;
+import android.os.SystemClock;
 import android.os.Parcelable;
 import android.provider.DocumentsContract;
 import android.provider.Settings;
@@ -133,6 +136,15 @@ public class PlayerActivity extends Activity {
     private boolean videoLoading;
     // Counts automatic catch-up source recoveries; reset only when a new item is initialized.
     private long catchupRecoveryAttempts = 0;
+    private static final long CATCHUP_HLS_WATCHDOG_INTERVAL_MS = 2000L;
+    private static final long CATCHUP_HLS_STALL_TIMEOUT_MS = 15000L;
+    private final Handler catchupHlsWatchdogHandler = new Handler(Looper.getMainLooper());
+    private Runnable catchupHlsWatchdogRunnable;
+    private boolean catchupHlsPlayback;
+    private boolean catchupHlsReachedReady;
+    private boolean catchupRecoveryScheduled;
+    private long catchupHlsLastPositionMs = C.TIME_UNSET;
+    private long catchupHlsLastProgressElapsedMs = C.TIME_UNSET;
     public static boolean controllerVisible;
     public static boolean controllerVisibleFully;
     public static Snackbar snackbar;
@@ -1153,6 +1165,9 @@ public class PlayerActivity extends Activity {
     }
 
     public void initializePlayer() {
+        stopCatchupHlsWatchdog();
+        catchupHlsPlayback = false;
+        catchupRecoveryScheduled = false;
         catchupRecoveryAttempts = 0;
         boolean isNetworkUri = Utils.isSupportedNetworkUri(mPrefs.mediaUri);
         haveMedia = mPrefs.mediaUri != null;
@@ -1227,8 +1242,9 @@ public class PlayerActivity extends Activity {
             boolean isHlsSource = isLikelyStalkerHlsUrl()
                     || MimeTypes.APPLICATION_M3U8.equals(mPrefs.mediaType)
                     || (mediaPath != null && mediaPath.toLowerCase(Locale.ROOT).endsWith(".m3u8"));
+            boolean catchupHlsSource = isHlsSource && isLikelyCatchupUrl();
+            catchupHlsPlayback = catchupHlsSource;
             if (isHlsSource) {
-                boolean catchupHlsSource = isLikelyCatchupUrl();
                 if (catchupHlsSource) {
                     // Keep a one-minute forward reserve and allow it to grow to two
                     // minutes. Media3 still downloads through its normal HLS loader;
@@ -1383,6 +1399,9 @@ public class PlayerActivity extends Activity {
 
         player.addListener(playerListener);
         player.prepare();
+        if (catchupHlsPlayback) {
+            startCatchupHlsWatchdog();
+        }
 
         if (restorePlayState) {
             restorePlayState = false;
@@ -1416,6 +1435,8 @@ public class PlayerActivity extends Activity {
     }
 
     public void releasePlayer(boolean save) {
+        stopCatchupHlsWatchdog();
+        catchupHlsPlayback = false;
         if (save) {
             savePlayer();
         }
@@ -1574,6 +1595,14 @@ public class PlayerActivity extends Activity {
             // This also restores the Play/Pause control after catch-up HLS recovery.
             if (state == Player.STATE_READY) {
                 updateLoading(false);
+                if (isLikelyCatchupUrl()) {
+                    catchupRecoveryScheduled = false;
+                    if (catchupHlsPlayback && player != null) {
+                        catchupHlsReachedReady = true;
+                        catchupHlsLastPositionMs = player.getCurrentPosition();
+                        catchupHlsLastProgressElapsedMs = SystemClock.elapsedRealtime();
+                    }
+                }
             }
 
             boolean isNearEnd = false;
@@ -1704,6 +1733,83 @@ public class PlayerActivity extends Activity {
         }
     }
 
+    private void stopCatchupHlsWatchdog() {
+        Runnable runnable = catchupHlsWatchdogRunnable;
+        catchupHlsWatchdogRunnable = null;
+        if (runnable != null) {
+            catchupHlsWatchdogHandler.removeCallbacks(runnable);
+        }
+        catchupHlsReachedReady = false;
+        catchupRecoveryScheduled = false;
+        catchupHlsLastPositionMs = C.TIME_UNSET;
+        catchupHlsLastProgressElapsedMs = C.TIME_UNSET;
+    }
+
+    /**
+     * Watches only recognized Catch-up HLS playback. If Media3 remains READY or
+     * BUFFERING but playback time does not advance for 15 seconds while playback
+     * is requested and not suppressed, rebuild the HLS source at the current
+     * position. Normal HLS, MPEG-TS, VOD and local playback are not monitored.
+     */
+    private void startCatchupHlsWatchdog() {
+        stopCatchupHlsWatchdog();
+        if (!catchupHlsPlayback || player == null) return;
+
+        catchupHlsLastPositionMs = player.getCurrentPosition();
+        catchupHlsLastProgressElapsedMs = SystemClock.elapsedRealtime();
+        Runnable watchdog = new Runnable() {
+            @Override
+            public void run() {
+                if (catchupHlsWatchdogRunnable != this) return;
+                ExoPlayer currentPlayer = player;
+                if (currentPlayer == null || !catchupHlsPlayback || isFinishing() || isDestroyed()) {
+                    stopCatchupHlsWatchdog();
+                    return;
+                }
+
+                long nowMs = SystemClock.elapsedRealtime();
+                if (!currentPlayer.getPlayWhenReady()
+                        || currentPlayer.getPlaybackSuppressionReason() != Player.PLAYBACK_SUPPRESSION_REASON_NONE) {
+                    catchupHlsLastPositionMs = currentPlayer.getCurrentPosition();
+                    catchupHlsLastProgressElapsedMs = nowMs;
+                } else {
+                    int playbackState = currentPlayer.getPlaybackState();
+                    if (playbackState == Player.STATE_READY) {
+                        catchupHlsReachedReady = true;
+                    }
+
+                    if (catchupHlsReachedReady
+                            && (playbackState == Player.STATE_READY || playbackState == Player.STATE_BUFFERING)) {
+                        long positionMs = currentPlayer.getCurrentPosition();
+                        if (catchupHlsLastPositionMs == C.TIME_UNSET
+                                || positionMs != catchupHlsLastPositionMs) {
+                            catchupHlsLastPositionMs = positionMs;
+                            catchupHlsLastProgressElapsedMs = nowMs;
+                        } else if (catchupHlsLastProgressElapsedMs != C.TIME_UNSET
+                                && nowMs - catchupHlsLastProgressElapsedMs >= CATCHUP_HLS_STALL_TIMEOUT_MS
+                                && !catchupRecoveryScheduled) {
+                            Log.w(TAG, "Catch-up HLS playback made no progress for "
+                                    + (nowMs - catchupHlsLastProgressElapsedMs)
+                                    + " ms; rebuilding source at " + positionMs + " ms");
+                            catchupHlsReachedReady = false;
+                            recoverCatchupPlayback();
+                        }
+                    } else if (playbackState != Player.STATE_READY
+                            && playbackState != Player.STATE_BUFFERING) {
+                        catchupHlsLastPositionMs = currentPlayer.getCurrentPosition();
+                        catchupHlsLastProgressElapsedMs = nowMs;
+                    }
+                }
+
+                if (catchupHlsWatchdogRunnable == this) {
+                    catchupHlsWatchdogHandler.postDelayed(this, CATCHUP_HLS_WATCHDOG_INTERVAL_MS);
+                }
+            }
+        };
+        catchupHlsWatchdogRunnable = watchdog;
+        catchupHlsWatchdogHandler.postDelayed(watchdog, CATCHUP_HLS_WATCHDOG_INTERVAL_MS);
+    }
+
     /**
      * Recreates the catch-up media source after a fatal HLS source error.
      * Recreating the source makes Media3 request the playlist again, while
@@ -1718,6 +1824,9 @@ public class PlayerActivity extends Activity {
                 || isFinishing() || isDestroyed()) {
             return false;
         }
+        if (catchupRecoveryScheduled) return true;
+        catchupRecoveryScheduled = true;
+        catchupHlsReachedReady = false;
 
         final long resumePositionMs = Math.max(0L, player.getCurrentPosition());
         final boolean shouldResume = player.getPlayWhenReady();
