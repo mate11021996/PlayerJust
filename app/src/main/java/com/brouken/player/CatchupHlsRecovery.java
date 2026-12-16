@@ -49,8 +49,10 @@ final class CatchupHlsRecovery {
     static HlsMediaSource.Factory createFactory(
             GrowingHlsDataSource.Factory growingDataSourceFactory,
             boolean enable404Recovery,
-            boolean enableBackgroundPlaylistRefresh) {
-        RecoveryController controller = new RecoveryController(enableBackgroundPlaylistRefresh);
+            boolean enableBackgroundPlaylistRefresh,
+            Runnable trackerStoppedCallback) {
+        RecoveryController controller = new RecoveryController(
+                enableBackgroundPlaylistRefresh, trackerStoppedCallback);
         controller.setPlaylistDataSourceFactory(growingDataSourceFactory);
 
         HlsDataSourceFactory hlsDataSourceFactory = dataType -> {
@@ -184,6 +186,7 @@ final class CatchupHlsRecovery {
         private static final long BACKGROUND_REFRESH_INITIAL_DELAY_MS = 1500L;
 
         private final boolean enableBackgroundPlaylistRefresh;
+        private final Runnable trackerStoppedCallback;
         private volatile BackgroundPlaylistRefreshRunnable backgroundRefreshRunnable;
         private volatile HlsPlaylistTracker tracker;
         private volatile Handler trackerHandler;
@@ -213,8 +216,9 @@ final class CatchupHlsRecovery {
 
         private long playlistVersion;
 
-        RecoveryController(boolean enableBackgroundPlaylistRefresh) {
+        RecoveryController(boolean enableBackgroundPlaylistRefresh, Runnable trackerStoppedCallback) {
             this.enableBackgroundPlaylistRefresh = enableBackgroundPlaylistRefresh;
+            this.trackerStoppedCallback = trackerStoppedCallback;
         }
 
         private void startBackgroundPlaylistRefresh() {
@@ -236,7 +240,10 @@ final class CatchupHlsRecovery {
         private void onTrackerStopped() {
             trackerStopped = true;
             stopBackgroundPlaylistRefresh();
-            Log.w(TAG, "Media3 stopped the HLS playlist tracker; playback watchdog will handle a stalled catch-up source");
+            Log.w(TAG, "Media3 stopped the HLS playlist tracker");
+            if (trackerStoppedCallback != null && trackerHandler != null) {
+                trackerHandler.post(trackerStoppedCallback);
+            }
         }
 
         private void stopBackgroundPlaylistRefresh() {
