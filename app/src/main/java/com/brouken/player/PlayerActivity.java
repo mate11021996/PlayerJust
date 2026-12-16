@@ -1226,9 +1226,11 @@ public class PlayerActivity extends Activity {
             boolean isHlsSource = isLikelyStalkerHlsUrl()
                     || MimeTypes.APPLICATION_M3U8.equals(mPrefs.mediaType)
                     || (mediaPath != null && mediaPath.toLowerCase(Locale.ROOT).endsWith(".m3u8"));
-            if (isHlsSource && (isLikelyCatchupUrl() || isLikelyStalkerHlsUrl())) {
-                // Catch-up HLS gets a tracker-aware 404 retry path. Non-HLS
-                // timeshift streams and other network media keep the normal factory.
+            if (isHlsSource) {
+                // Keep HLS segment recovery below Media3's source/player layer for all
+                // network HLS streams. Transient segment failures are retried in place,
+                // while catch-up playlist rewriting remains gated by the data-source
+                // factory flags above. MPEG-TS and other non-HLS sources are untouched.
                 playerBuilder.setMediaSourceFactory(
                         CatchupHlsRecovery.createFactory(growingDataSourceFactory, true));
             } else {
