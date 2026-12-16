@@ -502,16 +502,16 @@ final class CatchupHlsRecovery {
 
         private final DataSource upstream;
         private final RecoveryController controller;
-        private final boolean normalizeCatchupTargetDuration;
+        private final boolean normalizeTargetDuration;
         private Uri playlistUri;
         private byte[] playlistBytes;
         private int playlistPosition;
 
         PlaylistTrackingDataSource(DataSource upstream, RecoveryController controller,
-                                   boolean normalizeCatchupTargetDuration) {
+                                   boolean normalizeTargetDuration) {
             this.upstream = upstream;
             this.controller = controller;
-            this.normalizeCatchupTargetDuration = normalizeCatchupTargetDuration;
+            this.normalizeTargetDuration = normalizeTargetDuration;
         }
 
         @Override
@@ -558,7 +558,7 @@ final class CatchupHlsRecovery {
                                         + contentType(upstream.getResponseHeaders()) + ")");
                     }
 
-                    byte[] mediaPlaylistBytes = normalizeCatchupTargetDuration
+                    byte[] mediaPlaylistBytes = normalizeTargetDuration
                             ? normalizeCatchupTargetDuration(bytes) : bytes;
                     playlistBytes = mediaPlaylistBytes;
                     playlistPosition = 0;
@@ -568,7 +568,7 @@ final class CatchupHlsRecovery {
                             + ", responseUri=" + safeUri(responseUri)
                             + ", contentType=" + contentType(upstream.getResponseHeaders())
                             + ", bytes=" + bytes.length + ", retries=" + retryIndex);
-                    return bytes.length;
+                    return playlistBytes.length;
                 } catch (IOException error) {
                     boolean retryable = isTransient(error)
                             || error instanceof InvalidHlsPlaylistException
@@ -635,10 +635,10 @@ final class CatchupHlsRecovery {
                 if (oldTargetDuration == requiredTargetDuration) return bytes;
                 body = targetMatcher.replaceFirst("#EXT-X-TARGETDURATION:" + requiredTargetDuration);
             } else {
-                int firstLineEnd = body.indexOf('\\n');
+                int firstLineEnd = body.indexOf('\n');
                 if (firstLineEnd < 0) return bytes;
                 body = body.substring(0, firstLineEnd + 1)
-                        + "#EXT-X-TARGETDURATION:" + requiredTargetDuration + "\\n"
+                        + "#EXT-X-TARGETDURATION:" + requiredTargetDuration + "\n"
                         + body.substring(firstLineEnd + 1);
             }
 
