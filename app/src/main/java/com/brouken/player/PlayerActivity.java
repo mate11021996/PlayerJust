@@ -1261,7 +1261,8 @@ public class PlayerActivity extends Activity {
                 // untouched.
                 playerBuilder.setMediaSourceFactory(
                         CatchupHlsRecovery.createFactory(
-                                growingDataSourceFactory, true, catchupHlsSource));
+                                growingDataSourceFactory, true, catchupHlsSource,
+                                catchupHlsSource ? this::onCatchupHlsTrackerStopped : null));
             } else {
                 playerBuilder.setMediaSourceFactory(new DefaultMediaSourceFactory(
                         growingDataSourceFactory, extractorsFactory));
@@ -1731,6 +1732,29 @@ public class PlayerActivity extends Activity {
                 }
             }
         }
+    }
+
+    /**
+     * A stopped tracker normally means Media3 released the source. When the
+     * Catch-up item is still actively selected, however, rebuild it after a
+     * short grace period instead of waiting for the forward buffer to run dry.
+     */
+    private void onCatchupHlsTrackerStopped() {
+        if (!alive || !catchupHlsPlayback || player == null || playerView == null
+                || !player.getPlayWhenReady() || catchupRecoveryScheduled) {
+            return;
+        }
+        playerView.postDelayed(() -> {
+            if (!alive || !catchupHlsPlayback || player == null || playerView == null
+                    || !player.getPlayWhenReady() || catchupRecoveryScheduled) {
+                return;
+            }
+            int state = player.getPlaybackState();
+            if (state == Player.STATE_READY || state == Player.STATE_BUFFERING) {
+                Log.w(TAG, "Catch-up HLS tracker stopped while item is still active; rebuilding source");
+                recoverCatchupPlayback();
+            }
+        }, 1000L);
     }
 
     private void stopCatchupHlsWatchdog() {
