@@ -30,6 +30,7 @@ import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.lang.ref.WeakReference;
 
 /**
  * Keeps HLS manifests and media segments resilient to short IPTV transport failures.
@@ -45,8 +46,9 @@ final class CatchupHlsRecovery {
 
     static HlsMediaSource.Factory createFactory(
             GrowingHlsDataSource.Factory growingDataSourceFactory,
-            boolean enable404Recovery) {
-        RecoveryController controller = new RecoveryController();
+            boolean enable404Recovery,
+            boolean enableBackgroundPlaylistRefresh) {
+        RecoveryController controller = new RecoveryController(enableBackgroundPlaylistRefresh);
         controller.setPlaylistDataSourceFactory(growingDataSourceFactory);
 
         HlsDataSourceFactory hlsDataSourceFactory = dataType -> {
@@ -163,6 +165,11 @@ final class CatchupHlsRecovery {
     }
 
     private static final class RecoveryController {
+        private static final long BACKGROUND_REFRESH_INTERVAL_MS = 5000L;
+        private static final long BACKGROUND_REFRESH_INITIAL_DELAY_MS = 1500L;
+
+        private final boolean enableBackgroundPlaylistRefresh;
+        private volatile BackgroundPlaylistRefreshRunnable backgroundRefreshRunnable;
         private volatile HlsPlaylistTracker tracker;
         private volatile Handler trackerHandler;
         private volatile DataSource.Factory playlistDataSourceFactory;
@@ -188,6 +195,60 @@ final class CatchupHlsRecovery {
 
         private long playlistVersion;
 
+        RecoveryController(boolean enableBackgroundPlaylistRefresh) {
+            this.enableBackgroundPlaylistRefresh = enableBackgroundPlaylistRefresh;
+        }
+
+        private void startBackgroundPlaylistRefresh() {
+            if (!enableBackgroundPlaylistRefresh || activePlaylistRequestUri == null
+                    || tracker == null || trackerHandler == null) {
+                return;
+            }
+            synchronized (this) {
+                if (backgroundRefreshRunnable != null) return;
+                BackgroundPlaylistRefreshRunnable runnable =
+                        new BackgroundPlaylistRefreshRunnable(this, trackerHandler);
+                backgroundRefreshRunnable = runnable;
+                trackerHandler.postDelayed(runnable, BACKGROUND_REFRESH_INITIAL_DELAY_MS);
+                Log.i(TAG, "Started background catch-up playlist refresh every "
+                        + BACKGROUND_REFRESH_INTERVAL_MS + " ms");
+            }
+        }
+
+        private void refreshPlaylistInBackground() {
+            HlsPlaylistTracker currentTracker = tracker;
+            Uri requestUri = activePlaylistRequestUri;
+            if (currentTracker == null || requestUri == null) return;
+            try {
+                // Use the original URI registered by Media3, not the redirect target.
+                // Media3 ignores this call while the same playlist request is in flight.
+                currentTracker.refreshPlaylist(requestUri);
+            } catch (RuntimeException error) {
+                Log.w(TAG, "Background catch-up playlist refresh failed for "
+                        + safeUri(requestUri), error);
+            }
+        }
+
+        private static final class BackgroundPlaylistRefreshRunnable implements Runnable {
+            private final WeakReference<RecoveryController> controllerReference;
+            private final Handler handler;
+
+            BackgroundPlaylistRefreshRunnable(RecoveryController controller, Handler handler) {
+                controllerReference = new WeakReference<>(controller);
+                this.handler = handler;
+            }
+
+            @Override
+            public void run() {
+                RecoveryController controller = controllerReference.get();
+                if (controller == null) return;
+                controller.refreshPlaylistInBackground();
+                // Weak reference prevents the main looper from retaining a released player.
+                if (controller.tracker != null && controller.trackerHandler == handler) {
+                    handler.postDelayed(this, BACKGROUND_REFRESH_INTERVAL_MS);
+                }
+            }
+        }
 
         synchronized void onPlaylistLoaded(Uri uri, byte[] bytes) {
             if (uri == null || bytes == null || bytes.length == 0) return;
@@ -236,6 +297,7 @@ final class CatchupHlsRecovery {
             notifyAll();
             Log.d(TAG, "Playlist loaded: uri=" + safeUri(uri) + ", sequence=" + mediaSequence
                     + ", segments=" + segments.size() + ", version=" + playlistVersion);
+            startBackgroundPlaylistRefresh();
         }
 
         synchronized Long findSequenceForSegment(Uri segmentUri) {
