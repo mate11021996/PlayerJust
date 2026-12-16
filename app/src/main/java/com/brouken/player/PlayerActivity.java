@@ -1759,7 +1759,7 @@ public class PlayerActivity extends Activity {
             }
             int state = player.getPlaybackState();
             if (state == Player.STATE_READY || state == Player.STATE_BUFFERING) {
-                Log.w(TAG, "Catch-up HLS tracker stopped while item is still active; rebuilding source");
+                android.util.Log.w("PlayerActivity", "Catch-up HLS tracker stopped while item is still active; rebuilding source");
                 recoverCatchupPlayback();
             }
         }, 1000L);
@@ -1820,7 +1820,7 @@ public class PlayerActivity extends Activity {
                         } else if (catchupHlsLastProgressElapsedMs != C.TIME_UNSET
                                 && nowMs - catchupHlsLastProgressElapsedMs >= CATCHUP_HLS_STALL_TIMEOUT_MS
                                 && !catchupRecoveryScheduled) {
-                            Log.w(TAG, "Catch-up HLS playback made no progress for "
+                            android.util.Log.w("PlayerActivity", "Catch-up HLS playback made no progress for "
                                     + (nowMs - catchupHlsLastProgressElapsedMs)
                                     + " ms; rebuilding source at " + positionMs + " ms");
                             catchupHlsReachedReady = false;
