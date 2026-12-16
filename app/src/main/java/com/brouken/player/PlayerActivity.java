@@ -1266,7 +1266,7 @@ public class PlayerActivity extends Activity {
                         CatchupHlsRecovery.createFactory(
                                 growingDataSourceFactory, true, catchupHlsSource,
                                 catchupHlsSource
-                                        ? () -> onCatchupHlsTrackerStopped(trackerCallbackGeneration)
+                                        ? () -> onCatchupHlsRefreshStalled(trackerCallbackGeneration)
                                         : null));
             } else {
                 playerBuilder.setMediaSourceFactory(new DefaultMediaSourceFactory(
@@ -1741,11 +1741,11 @@ public class PlayerActivity extends Activity {
     }
 
     /**
-     * A stopped tracker normally means Media3 released the source. When the
-     * Catch-up item is still actively selected, however, rebuild it after a
-     * short grace period instead of waiting for the forward buffer to run dry.
+     * A stopped tracker or missing valid manifests can leave the Catch-up item
+     * running only on its forward buffer. Rebuild the source before that buffer
+     * runs dry, but only when the same Catch-up playback is still active.
      */
-    private void onCatchupHlsTrackerStopped(long trackerCallbackGeneration) {
+    private void onCatchupHlsRefreshStalled(long trackerCallbackGeneration) {
         if (trackerCallbackGeneration != catchupPlaybackGeneration
                 || !alive || !catchupHlsPlayback || player == null || playerView == null
                 || !player.getPlayWhenReady() || catchupRecoveryScheduled) {
@@ -1759,7 +1759,7 @@ public class PlayerActivity extends Activity {
             }
             int state = player.getPlaybackState();
             if (state == Player.STATE_READY || state == Player.STATE_BUFFERING) {
-                android.util.Log.w("PlayerActivity", "Catch-up HLS tracker stopped while item is still active; rebuilding source");
+                android.util.Log.w("PlayerActivity", "Catch-up HLS tracker or playlist stopped responding; rebuilding source");
                 recoverCatchupPlayback();
             }
         }, 1000L);
