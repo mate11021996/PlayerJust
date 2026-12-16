@@ -21,6 +21,10 @@ import androidx.media3.exoplayer.upstream.LoadErrorHandlingPolicy;
 
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
+import java.net.ConnectException;
+import java.net.NoRouteToHostException;
+import java.net.SocketTimeoutException;
+import java.net.UnknownHostException;
 import java.nio.charset.StandardCharsets;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
@@ -39,6 +43,9 @@ final class CatchupHlsRecovery {
     // Keep the retry window shorter than the old 4.2-second sequence.
     // The live playlist is refreshed independently by Media3's tracker.
     private static final long[] RETRY_DELAYS_MS = {150, 300, 600, 1000};
+    // Retry short-lived network/HTTP failures inside the segment data source so
+    // buffered playback is not torn down by Media3's higher-level error handling.
+    private static final long[] TRANSIENT_RETRY_DELAYS_MS = {250, 500, 1000};
 
     private CatchupHlsRecovery() {}
 
@@ -329,14 +336,12 @@ final class CatchupHlsRecovery {
 
         void onPlaylistRequested(DataSpec dataSpec) {
             if (dataSpec == null || dataSpec.uri == null) return;
-            String path = dataSpec.uri.getPath();
-            // Keep the original media-playlist request, including its method, headers,
-            // body and flags. Do not replace it with the redirected timeshift URL.
-            if (path != null && path.toLowerCase(java.util.Locale.US).endsWith(".m3u8")) {
-                activePlaylistDataSpec = dataSpec;
-                activePlaylistRequestUri = dataSpec.uri;
-                Log.d(TAG, "Remembered original playlist request: " + safeUri(dataSpec.uri));
-            }
+            // This callback is used only by the HLS manifest data source. Keep the
+            // complete original request even for PHP endpoints such as live.php and
+            // timeshift.php; those URLs do not necessarily end in .m3u8.
+            activePlaylistDataSpec = dataSpec;
+            activePlaylistRequestUri = dataSpec.uri;
+            Log.d(TAG, "Remembered original HLS playlist request: " + safeUri(dataSpec.uri));
         }
 
         boolean requestPlaylistRefresh() {
@@ -453,52 +458,70 @@ final class CatchupHlsRecovery {
         public long open(DataSpec dataSpec) throws IOException {
             DataSpec currentSpec = dataSpec;
             int retryIndex = 0;
+            int transientRetryIndex = 0;
             Long segmentSequence = controller.findSequenceForSegment(dataSpec.uri);
             Uri playlistUri = controller.activePlaylistUri;
             while (true) {
                 try {
                     return upstream.open(currentSpec);
                 } catch (IOException error) {
-                    if (!isNotFound(error) || retryIndex >= RETRY_DELAYS_MS.length) {
-                        throw error;
-                    }
+                    if (isNotFound(error) && retryIndex < RETRY_DELAYS_MS.length) {
+                        Uri failedUri = currentSpec.uri;
+                        long previousVersion = controller.getPlaylistVersion(playlistUri);
+                        Log.d(TAG, "Segment returned 404; retry " + (retryIndex + 1)
+                                + "/" + RETRY_DELAYS_MS.length
+                                + ", direct playlist refresh will be attempted"
+                                + ", sequence=" + segmentSequence);
 
-                    Uri failedUri = currentSpec.uri;
-                    long previousVersion = controller.getPlaylistVersion(playlistUri);
-                    Log.d(TAG, "Segment returned 404; retry " + (retryIndex + 1)
-                            + "/" + RETRY_DELAYS_MS.length
-                            + ", direct playlist refresh will be attempted"
-                            + ", sequence=" + segmentSequence);
-
-                    try {
-                        upstream.close();
-                    } catch (IOException ignored) {
-                        // The failed open may not have acquired a connection.
-                    }
-
-                    long waitMs = RETRY_DELAYS_MS[retryIndex++];
-                    if (segmentSequence != null && playlistUri != null) {
-                        RecoveryController.SegmentReplacement replacement = controller.awaitUpdatedSegment(
-                                playlistUri, segmentSequence, failedUri, previousVersion,
-                                Math.max(2000L, waitMs));
-                        if (replacement != null) {
-                            currentSpec = currentSpec.buildUpon().setUri(replacement.uri).build();
-                            segmentSequence = replacement.sequence;
-                            Log.d(TAG, "Retrying sequence " + segmentSequence
-                                    + " with refreshed segment URI: " + replacement.uri);
+                        closeAfterFailedOpen();
+                        long waitMs = RETRY_DELAYS_MS[retryIndex++];
+                        if (segmentSequence != null && playlistUri != null) {
+                            RecoveryController.SegmentReplacement replacement = controller.awaitUpdatedSegment(
+                                    playlistUri, segmentSequence, failedUri, previousVersion,
+                                    Math.max(2000L, waitMs));
+                            if (replacement != null) {
+                                currentSpec = currentSpec.buildUpon().setUri(replacement.uri).build();
+                                segmentSequence = replacement.sequence;
+                                Log.d(TAG, "Retrying sequence " + segmentSequence
+                                        + " with refreshed segment URI: " + replacement.uri);
+                            } else {
+                                Log.d(TAG, "No usable replacement segment after sequence " + segmentSequence
+                                        + "; retrying current URI after playlist refresh wait");
+                            }
                         } else {
-                            Log.d(TAG, "No usable replacement segment after sequence " + segmentSequence
-                                    + "; retrying current URI after playlist refresh wait");
+                            sleepBeforeRetry(waitMs, "missing HLS segment");
                         }
-                    } else {
-                        try {
-                            Thread.sleep(waitMs);
-                        } catch (InterruptedException interrupted) {
-                            Thread.currentThread().interrupt();
-                            throw new IOException("Interrupted while retrying a missing HLS segment", interrupted);
-                        }
+                        continue;
                     }
+
+                    if (isTransient(error) && transientRetryIndex < TRANSIENT_RETRY_DELAYS_MS.length) {
+                        long waitMs = TRANSIENT_RETRY_DELAYS_MS[transientRetryIndex++];
+                        Log.w(TAG, "Transient HLS segment request failure; retry "
+                                + transientRetryIndex + "/" + TRANSIENT_RETRY_DELAYS_MS.length
+                                + " after " + waitMs + " ms: " + safeUri(currentSpec.uri), error);
+                        closeAfterFailedOpen();
+                        sleepBeforeRetry(waitMs, "transient HLS segment request");
+                        continue;
+                    }
+                    throw error;
                 }
+            }
+        }
+
+        private void closeAfterFailedOpen() {
+            try {
+                upstream.close();
+            } catch (IOException ignored) {
+                // A failed open may not have acquired a connection.
+            }
+        }
+
+        private static void sleepBeforeRetry(long waitMs, String operation) throws IOException {
+            try {
+                Thread.sleep(waitMs);
+            } catch (InterruptedException interrupted) {
+                Thread.currentThread().interrupt();
+                throw new IOException("Interrupted while retrying " + operation, interrupted);
             }
         }
 
@@ -507,6 +530,27 @@ final class CatchupHlsRecovery {
             while (current != null) {
                 if (current instanceof HttpDataSource.InvalidResponseCodeException) {
                     return ((HttpDataSource.InvalidResponseCodeException) current).responseCode == 404;
+                }
+                current = current.getCause();
+            }
+            return false;
+        }
+
+        private static boolean isTransient(IOException error) {
+            Throwable current = error;
+            while (current != null) {
+                if (current instanceof HttpDataSource.InvalidResponseCodeException) {
+                    int code = ((HttpDataSource.InvalidResponseCodeException) current).responseCode;
+                    if (code == 408 || code == 425 || code == 429
+                            || code == 500 || code == 502 || code == 503 || code == 504) {
+                        return true;
+                    }
+                }
+                if (current instanceof SocketTimeoutException
+                        || current instanceof ConnectException
+                        || current instanceof NoRouteToHostException
+                        || current instanceof UnknownHostException) {
+                    return true;
                 }
                 current = current.getCause();
             }
