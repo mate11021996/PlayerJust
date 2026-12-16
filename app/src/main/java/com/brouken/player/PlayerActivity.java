@@ -1230,11 +1230,11 @@ public class PlayerActivity extends Activity {
             if (isHlsSource) {
                 boolean catchupHlsSource = isLikelyCatchupUrl();
                 if (catchupHlsSource) {
-                    // Keep a two-minute forward reserve and allow it to grow to three
+                    // Keep a one-minute forward reserve and allow it to grow to two
                     // minutes. Media3 still downloads through its normal HLS loader;
                     // there is no duplicate prefetch connection to the IPTV server.
                     DefaultLoadControl catchupLoadControl = new DefaultLoadControl.Builder()
-                            .setBufferDurationsMs(120_000, 180_000, 4_000, 8_000)
+                            .setBufferDurationsMs(60_000, 120_000, 4_000, 8_000)
                             .build();
                     playerBuilder.setLoadControl(catchupLoadControl);
                 }
