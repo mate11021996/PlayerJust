@@ -49,8 +49,10 @@ final class CatchupHlsRecovery {
     static HlsMediaSource.Factory createFactory(
             GrowingHlsDataSource.Factory growingDataSourceFactory,
             boolean enable404Recovery,
-            boolean enableBackgroundPlaylistRefresh) {
-        RecoveryController controller = new RecoveryController(enableBackgroundPlaylistRefresh);
+            boolean enableBackgroundPlaylistRefresh,
+            Runnable trackerStoppedCallback) {
+        RecoveryController controller = new RecoveryController(
+                enableBackgroundPlaylistRefresh, trackerStoppedCallback);
         controller.setPlaylistDataSourceFactory(growingDataSourceFactory);
 
         HlsDataSourceFactory hlsDataSourceFactory = dataType -> {
@@ -73,12 +75,13 @@ final class CatchupHlsRecovery {
                                 loadErrorHandlingPolicy,
                                 playlistParserFactory,
                                 cmcdConfiguration);
+                        Object trackerToken = new Object();
                         HlsPlaylistTracker lifecycleAwareTracker = (HlsPlaylistTracker) Proxy.newProxyInstance(
                                 HlsPlaylistTracker.class.getClassLoader(),
                                 new Class<?>[] {HlsPlaylistTracker.class},
                                 (proxy, method, args) -> {
                                     if ("stop".equals(method.getName())) {
-                                        controller.stopBackgroundPlaylistRefresh();
+                                        controller.onTrackerStopped(trackerToken);
                                     }
                                     try {
                                         return method.invoke(delegate, args);
@@ -86,7 +89,7 @@ final class CatchupHlsRecovery {
                                         throw invocationError.getCause();
                                     }
                                 });
-                        controller.setTracker(lifecycleAwareTracker);
+                        controller.setTracker(lifecycleAwareTracker, trackerToken);
                         return lifecycleAwareTracker;
                     });
         }
@@ -184,9 +187,16 @@ final class CatchupHlsRecovery {
         private static final long BACKGROUND_REFRESH_INITIAL_DELAY_MS = 1500L;
 
         private final boolean enableBackgroundPlaylistRefresh;
+        private final Runnable trackerStoppedCallback;
         private volatile BackgroundPlaylistRefreshRunnable backgroundRefreshRunnable;
         private volatile HlsPlaylistTracker tracker;
+        private volatile Object trackerToken;
         private volatile Handler trackerHandler;
+        private volatile boolean trackerStopped;
+        private volatile long lastPlaylistResponseElapsedMs;
+        private volatile long lastRefreshRequestElapsedMs;
+        private volatile long lastRecoveryCallbackElapsedMs;
+        private volatile boolean lastPlaylistEnded;
         private volatile DataSource.Factory playlistDataSourceFactory;
         private volatile DataSpec activePlaylistDataSpec;
         private volatile Uri activePlaylistRequestUri;
@@ -210,12 +220,13 @@ final class CatchupHlsRecovery {
 
         private long playlistVersion;
 
-        RecoveryController(boolean enableBackgroundPlaylistRefresh) {
+        RecoveryController(boolean enableBackgroundPlaylistRefresh, Runnable trackerStoppedCallback) {
             this.enableBackgroundPlaylistRefresh = enableBackgroundPlaylistRefresh;
+            this.trackerStoppedCallback = trackerStoppedCallback;
         }
 
         private void startBackgroundPlaylistRefresh() {
-            if (!enableBackgroundPlaylistRefresh || activePlaylistRequestUri == null
+            if (!enableBackgroundPlaylistRefresh || trackerStopped || activePlaylistRequestUri == null
                     || tracker == null || trackerHandler == null) {
                 return;
             }
@@ -227,6 +238,21 @@ final class CatchupHlsRecovery {
                 trackerHandler.postDelayed(runnable, BACKGROUND_REFRESH_INITIAL_DELAY_MS);
                 Log.i(TAG, "Started background catch-up playlist refresh every "
                         + BACKGROUND_REFRESH_INTERVAL_MS + " ms");
+            }
+        }
+
+        private void onTrackerStopped(Object stoppedTrackerToken) {
+            // A superseded media source may be released after a newer tracker has
+            // already been installed. Never let the old source stop the new loop.
+            if (trackerToken != stoppedTrackerToken) {
+                Log.d(TAG, "Ignoring stop from a superseded HLS playlist tracker");
+                return;
+            }
+            trackerStopped = true;
+            stopBackgroundPlaylistRefresh();
+            Log.w(TAG, "Media3 stopped the active HLS playlist tracker");
+            if (!lastPlaylistEnded && trackerStoppedCallback != null && trackerHandler != null) {
+                trackerHandler.post(trackerStoppedCallback);
             }
         }
 
@@ -243,7 +269,22 @@ final class CatchupHlsRecovery {
         private void refreshPlaylistInBackground() {
             HlsPlaylistTracker currentTracker = tracker;
             Uri requestUri = activePlaylistRequestUri;
-            if (currentTracker == null || requestUri == null) return;
+            if (trackerStopped || currentTracker == null || requestUri == null) return;
+            long nowMs = android.os.SystemClock.elapsedRealtime();
+            long previousRequestMs = lastRefreshRequestElapsedMs;
+            if (previousRequestMs > 0L && nowMs - previousRequestMs < 4000L) return;
+            lastRefreshRequestElapsedMs = nowMs;
+            long lastResponseMs = lastPlaylistResponseElapsedMs;
+            if (!lastPlaylistEnded && lastResponseMs > 0L && nowMs - lastResponseMs >= 15000L) {
+                Log.w(TAG, "No valid catch-up HLS playlist response for "
+                        + (nowMs - lastResponseMs) + " ms; requesting playback recovery");
+                long previousCallbackMs = lastRecoveryCallbackElapsedMs;
+                if (trackerStoppedCallback != null && trackerHandler != null
+                        && (previousCallbackMs == 0L || nowMs - previousCallbackMs >= 15000L)) {
+                    lastRecoveryCallbackElapsedMs = nowMs;
+                    trackerHandler.post(trackerStoppedCallback);
+                }
+            }
             try {
                 // Use the original URI registered by Media3, not the redirect target.
                 // Media3 ignores this call while the same playlist request is in flight.
@@ -266,10 +307,11 @@ final class CatchupHlsRecovery {
             @Override
             public void run() {
                 RecoveryController controller = controllerReference.get();
-                if (controller == null) return;
+                if (controller == null || controller.trackerStopped) return;
                 controller.refreshPlaylistInBackground();
                 // Weak reference prevents the main looper from retaining a released player.
-                if (controller.tracker != null && controller.trackerHandler == handler) {
+                if (!controller.trackerStopped && controller.tracker != null
+                        && controller.trackerHandler == handler) {
                     handler.postDelayed(this, BACKGROUND_REFRESH_INTERVAL_MS);
                 }
             }
@@ -317,6 +359,8 @@ final class CatchupHlsRecovery {
 
             String key = uri.toString();
             playlistVersion++;
+            lastPlaylistEnded = body.contains("#EXT-X-ENDLIST");
+            lastPlaylistResponseElapsedMs = android.os.SystemClock.elapsedRealtime();
             playlistSnapshots.put(key, new PlaylistSnapshot(playlistVersion, segments));
             activePlaylistUri = uri;
             notifyAll();
@@ -468,7 +512,13 @@ final class CatchupHlsRecovery {
             return snapshot == null ? playlistVersion : snapshot.version;
         }
 
-        void setTracker(HlsPlaylistTracker tracker) {
+        void setTracker(HlsPlaylistTracker tracker, Object trackerToken) {
+            this.trackerToken = trackerToken;
+            this.trackerStopped = false;
+            this.lastPlaylistResponseElapsedMs = 0L;
+            this.lastRefreshRequestElapsedMs = 0L;
+            this.lastRecoveryCallbackElapsedMs = 0L;
+            this.lastPlaylistEnded = false;
             this.tracker = tracker;
             Looper looper = Looper.myLooper();
             if (looper == null) looper = Looper.getMainLooper();
