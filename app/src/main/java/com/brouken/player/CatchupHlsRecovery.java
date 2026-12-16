@@ -22,8 +22,6 @@ import androidx.media3.exoplayer.upstream.LoadErrorHandlingPolicy;
 import java.io.ByteArrayOutputStream;
 import java.io.EOFException;
 import java.io.IOException;
-import java.net.ConnectException;
-import java.net.NoRouteToHostException;
 import java.net.SocketException;
 import java.net.SocketTimeoutException;
 import java.net.UnknownHostException;
@@ -34,21 +32,15 @@ import java.util.List;
 import java.util.Map;
 
 /**
- * Retries transient catch-up HLS segment 404 responses while asking Media3's
- * own playlist tracker to refresh the active media playlist in parallel.
- *
- * The segment load thread waits between attempts; playback can continue from
- * already buffered media while the playlist tracker performs its own reload.
+ * Keeps HLS manifests and media segments resilient to short IPTV transport failures.
+ * Complete manifests are validated before Media3 receives them, while interrupted
+ * segment reads resume at the byte offset already delivered to the extractor.
  */
 final class CatchupHlsRecovery {
     private static final String TAG = "CatchupHlsRecovery";
     // Keep the retry window shorter than the old 4.2-second sequence.
     // The live playlist is refreshed independently by Media3's tracker.
     private static final long[] RETRY_DELAYS_MS = {150, 300, 600, 1000};
-    // Retry short-lived network/HTTP failures inside the segment data source so
-    // buffered playback is not torn down by Media3's higher-level error handling.
-    private static final long[] TRANSIENT_RETRY_DELAYS_MS = {250, 500, 1000};
-
     private CatchupHlsRecovery() {}
 
     static HlsMediaSource.Factory createFactory(
@@ -162,9 +154,11 @@ final class CatchupHlsRecovery {
     }
 
     private static DataSpec resumeAt(DataSpec original, long bytesRead) {
+        long remainingLength = original.length == C.LENGTH_UNSET
+                ? C.LENGTH_UNSET : Math.max(0L, original.length - bytesRead);
         return original.buildUpon()
                 .setPosition(original.position + bytesRead)
-                .setLength(C.LENGTH_UNSET)
+                .setLength(remainingLength)
                 .build();
     }
 
