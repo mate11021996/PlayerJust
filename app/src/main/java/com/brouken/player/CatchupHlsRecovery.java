@@ -54,7 +54,7 @@ final class CatchupHlsRecovery {
         HlsDataSourceFactory hlsDataSourceFactory = dataType -> {
             DataSource source = growingDataSourceFactory.createDataSource();
             if (dataType == C.DATA_TYPE_MANIFEST) {
-                return new PlaylistTrackingDataSource(source, controller);
+                return new PlaylistTrackingDataSource(source, controller, enableBackgroundPlaylistRefresh);
             }
             if (enable404Recovery && dataType == C.DATA_TYPE_MEDIA) {
                 return new SegmentRetryDataSource(source, controller);
@@ -502,13 +502,16 @@ final class CatchupHlsRecovery {
 
         private final DataSource upstream;
         private final RecoveryController controller;
+        private final boolean normalizeCatchupTargetDuration;
         private Uri playlistUri;
         private byte[] playlistBytes;
         private int playlistPosition;
 
-        PlaylistTrackingDataSource(DataSource upstream, RecoveryController controller) {
+        PlaylistTrackingDataSource(DataSource upstream, RecoveryController controller,
+                                   boolean normalizeCatchupTargetDuration) {
             this.upstream = upstream;
             this.controller = controller;
+            this.normalizeCatchupTargetDuration = normalizeCatchupTargetDuration;
         }
 
         @Override
@@ -555,10 +558,12 @@ final class CatchupHlsRecovery {
                                         + contentType(upstream.getResponseHeaders()) + ")");
                     }
 
-                    playlistBytes = bytes;
+                    byte[] mediaPlaylistBytes = normalizeCatchupTargetDuration
+                            ? normalizeCatchupTargetDuration(bytes) : bytes;
+                    playlistBytes = mediaPlaylistBytes;
                     playlistPosition = 0;
                     Uri responseUri = upstream.getUri() != null ? upstream.getUri() : playlistUri;
-                    controller.onPlaylistLoaded(responseUri, bytes);
+                    controller.onPlaylistLoaded(responseUri, mediaPlaylistBytes);
                     Log.d(TAG, "Accepted complete HLS playlist: requestUri=" + safeUri(playlistUri)
                             + ", responseUri=" + safeUri(responseUri)
                             + ", contentType=" + contentType(upstream.getResponseHeaders())
@@ -589,6 +594,58 @@ final class CatchupHlsRecovery {
                     .replace("\uFEFF", "")
                     .trim();
             return prefix.startsWith("#EXTM3U");
+        }
+
+        /**
+         * IPTV providers sometimes publish a TARGETDURATION much larger than
+         * every real segment (for example 120 seconds for 6-second segments).
+         * Media3 uses this tag to schedule live playlist reloads. For Catch-up
+         * only, normalize it to the ceiling of the longest EXTINF duration so
+         * the tracker follows the actual segment cadence.
+         */
+        private static byte[] normalizeCatchupTargetDuration(byte[] bytes) {
+            String body = new String(bytes, StandardCharsets.UTF_8);
+            if (!body.contains("#EXTINF:")) return bytes;
+
+            java.util.regex.Matcher segmentMatcher = java.util.regex.Pattern
+                    .compile("(?m)^#EXTINF:([0-9]+(?:\\.[0-9]+)?)")
+                    .matcher(body);
+            double maxSegmentSeconds = 0d;
+            while (segmentMatcher.find()) {
+                try {
+                    maxSegmentSeconds = Math.max(maxSegmentSeconds,
+                            Double.parseDouble(segmentMatcher.group(1)));
+                } catch (NumberFormatException ignored) {
+                    // Ignore a malformed duration; other valid segment durations still count.
+                }
+            }
+            if (maxSegmentSeconds <= 0d) return bytes;
+
+            long requiredTargetDuration = Math.max(1L, (long) Math.ceil(maxSegmentSeconds));
+            java.util.regex.Matcher targetMatcher = java.util.regex.Pattern
+                    .compile("(?m)^#EXT-X-TARGETDURATION:(\\d+)[ \\t]*$")
+                    .matcher(body);
+            if (targetMatcher.find()) {
+                long oldTargetDuration;
+                try {
+                    oldTargetDuration = Long.parseLong(targetMatcher.group(1));
+                } catch (NumberFormatException ignored) {
+                    oldTargetDuration = requiredTargetDuration;
+                }
+                if (oldTargetDuration == requiredTargetDuration) return bytes;
+                body = targetMatcher.replaceFirst("#EXT-X-TARGETDURATION:" + requiredTargetDuration);
+            } else {
+                int firstLineEnd = body.indexOf('\\n');
+                if (firstLineEnd < 0) return bytes;
+                body = body.substring(0, firstLineEnd + 1)
+                        + "#EXT-X-TARGETDURATION:" + requiredTargetDuration + "\\n"
+                        + body.substring(firstLineEnd + 1);
+            }
+
+            Log.i(TAG, "Normalized Catch-up EXT-X-TARGETDURATION to "
+                    + requiredTargetDuration + "s from actual longest segment "
+                    + maxSegmentSeconds + "s");
+            return body.getBytes(StandardCharsets.UTF_8);
         }
 
         @Override
