@@ -103,6 +103,8 @@ import com.getkeepsafe.taptargetview.TapTargetView;
 import com.google.android.material.snackbar.Snackbar;
 
 import java.io.File;
+import java.io.OutputStream;
+import java.io.IOException;
 import java.lang.reflect.Field;
 import java.util.ArrayList;
 import java.util.Collections;
@@ -148,6 +150,7 @@ public class PlayerActivity extends Activity {
     private static final int REQUEST_CHOOSER_VIDEO_MEDIASTORE = 20;
     private static final int REQUEST_CHOOSER_SUBTITLE_MEDIASTORE = 21;
     private static final int REQUEST_SETTINGS = 100;
+    private static final int REQUEST_HLS_DIAGNOSTICS = 301;
     private static final int REQUEST_SYSTEM_CAPTIONS = 200;
     public static final int CONTROLLER_TIMEOUT = 3500;
     private static final String ACTION_MEDIA_CONTROL = "media_control";
@@ -220,6 +223,7 @@ public class PlayerActivity extends Activity {
     @RequiresApi(api = Build.VERSION_CODES.O)
     @Override
     protected void onCreate(Bundle savedInstanceState) {
+        HlsDiagnostics.initialize(this);
         // Rotate ASAP, before super/inflating to avoid glitches with activity launch animation
         mPrefs = new Prefs(this);
         Utils.setOrientation(this, mPrefs.orientation);
@@ -576,9 +580,21 @@ public class PlayerActivity extends Activity {
         //exoBasicControls.setVisibility(View.GONE);
 
         exoSettings.setOnLongClickListener(view -> {
-            //askForScope(false, false);
-            Intent intent = new Intent(this, SettingsActivity.class);
-            startActivityForResult(intent, REQUEST_SETTINGS);
+            new AlertDialog.Builder(this)
+                    .setTitle(R.string.settings)
+                    .setItems(new String[] { getString(R.string.settings), "Export HLS diagnostics" },
+                            (dialog, which) -> {
+                                if (which == 0) {
+                                    Intent intent = new Intent(this, SettingsActivity.class);
+                                    startActivityForResult(intent, REQUEST_SETTINGS);
+                                } else {
+                                    Intent intent = new Intent(Intent.ACTION_CREATE_DOCUMENT);
+                                    intent.addCategory(Intent.CATEGORY_OPENABLE);
+                                    intent.setType("text/plain");
+                                    intent.putExtra(Intent.EXTRA_TITLE, "PlayerJust-HLS-diagnostics.txt");
+                                    startActivityForResult(intent, REQUEST_HLS_DIAGNOSTICS);
+                                }
+                            }).show();
             return true;
         });
 
@@ -1129,6 +1145,26 @@ public class PlayerActivity extends Activity {
                     searchSubtitles();
                 } catch (SecurityException e) {
                     e.printStackTrace();
+                }
+            }
+        } else if (requestCode == REQUEST_HLS_DIAGNOSTICS) {
+            if (resultCode == RESULT_OK && data != null && data.getData() != null) {
+                try {
+                    File source = HlsDiagnostics.getLogFile();
+                    if (source == null || !source.exists()) {
+                        Toast.makeText(this, "No HLS diagnostic log yet", Toast.LENGTH_LONG).show();
+                    } else {
+                        try (java.io.FileInputStream input = new java.io.FileInputStream(source);
+                             OutputStream output = getContentResolver().openOutputStream(data.getData())) {
+                            if (output == null) throw new IOException("Cannot open selected destination");
+                            byte[] buffer = new byte[8192];
+                            int count;
+                            while ((count = input.read(buffer)) != -1) output.write(buffer, 0, count);
+                        }
+                        Toast.makeText(this, "HLS diagnostics exported", Toast.LENGTH_LONG).show();
+                    }
+                } catch (IOException error) {
+                    Toast.makeText(this, "Export failed: " + error.getMessage(), Toast.LENGTH_LONG).show();
                 }
             }
         } else if (requestCode == REQUEST_SETTINGS) {
