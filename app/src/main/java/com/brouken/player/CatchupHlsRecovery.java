@@ -97,8 +97,7 @@ final class CatchupHlsRecovery {
         if (uri == null) return "null";
         String path = uri.getPath();
         String suffix = "";
-        if (path != null) {
-            int dot = path.lastIndexOf('.');
+        if (path != null) {            int dot = path.lastIndexOf('.');
             if (dot > path.lastIndexOf('/')) suffix = path.substring(dot);
             if (suffix.length() > 12) suffix = "";
         }
@@ -153,6 +152,32 @@ final class CatchupHlsRecovery {
         return false;
     }
 
+    /** Records actionable transport details without writing URL query values or credentials. */
+    private static String describeHttpFailure(IOException error) {
+        StringBuilder details = new StringBuilder();
+        Throwable current = error;
+        int depth = 0;
+        while (current != null && depth++ < 8) {
+            if (details.length() > 0) details.append(" <- ");
+            details.append(current.getClass().getSimpleName());
+            if (current instanceof HttpDataSource.InvalidResponseCodeException) {
+                HttpDataSource.InvalidResponseCodeException httpError =
+                        (HttpDataSource.InvalidResponseCodeException) current;
+                details.append(" status=").append(httpError.responseCode);
+                details.append(" statusText=").append(httpError.responseMessage);
+                details.append(" contentType=").append(contentType(httpError.headerFields));
+                details.append(" responseBytes=")
+                        .append(httpError.responseBody == null ? 0 : httpError.responseBody.length);
+            } else if (current.getMessage() != null) {
+                String message = current.getMessage().replaceAll("https?://\\S+", "[url]");
+                if (message.length() > 240) message = message.substring(0, 240);
+                details.append(" message=").append(message);
+            }
+            current = current.getCause();
+        }
+        return details.toString();
+    }
+
     private static void closeQuietly(DataSource source) {
         try {
             source.close();
@@ -197,7 +222,6 @@ final class CatchupHlsRecovery {
             final long version;
             final Map<Long, Uri> segmentsBySequence;
             final Map<String, Long> sequenceByUri;
-
             PlaylistSnapshot(long version, Map<Long, Uri> segmentsBySequence) {
                 this.version = version;
                 this.segmentsBySequence = segmentsBySequence;
@@ -297,8 +321,7 @@ final class CatchupHlsRecovery {
             java.util.regex.Matcher sequenceMatcher = java.util.regex.Pattern
                     .compile("(?m)^#EXT-X-MEDIA-SEQUENCE:(\\d+)")
                     .matcher(body);
-            if (sequenceMatcher.find()) {
-                try {
+            if (sequenceMatcher.find()) {                try {
                     mediaSequence = Long.parseLong(sequenceMatcher.group(1));
                 } catch (NumberFormatException ignored) {
                     return;
@@ -397,8 +420,7 @@ final class CatchupHlsRecovery {
                     }
                 }
                 byte[] playlistBytes = output.toByteArray();
-                Log.d(TAG, "Direct playlist refresh read: bytes=" + playlistBytes.length
-                        + ", uri=" + safeUri(playlistUri));
+                Log.d(TAG, "Direct playlist refresh read: bytes=" + playlistBytes.length                        + ", uri=" + safeUri(playlistUri));
                 // The portal redirects the original .m3u8 request to its timeshift host.
                 // Parse relative segment URLs against the final response URI, but always
                 // repeat the original request DataSpec above (not the redirected URL).
@@ -498,7 +520,6 @@ final class CatchupHlsRecovery {
         boolean requestPlaylistRefresh() {
             return requestPlaylistRefresh(activePlaylistRequestUri);
         }
-
         boolean requestPlaylistRefresh(Uri playlistUri) {
             HlsPlaylistTracker currentTracker = tracker;
             Handler handler = trackerHandler;
@@ -597,8 +618,7 @@ final class CatchupHlsRecovery {
                     byte[] mediaPlaylistBytes = normalizeTargetDuration
                             ? normalizeCatchupTargetDuration(bytes) : bytes;
                     playlistBytes = mediaPlaylistBytes;
-                    playlistPosition = 0;
-                    Uri responseUri = upstream.getUri() != null ? upstream.getUri() : playlistUri;
+                    playlistPosition = 0;                    Uri responseUri = upstream.getUri() != null ? upstream.getUri() : playlistUri;
                     controller.onPlaylistLoaded(responseUri, mediaPlaylistBytes);
                     HlsDiagnostics.log("PLAYLIST_RESPONSE requestUri=" + safeUri(playlistUri)
                             + " responseUri=" + safeUri(responseUri)
@@ -697,8 +717,7 @@ final class CatchupHlsRecovery {
 
         @Override
         public Uri getUri() {
-            return upstream.getUri();
-        }
+            return upstream.getUri();        }
 
         @Override
         public Map<String, List<String>> getResponseHeaders() {
@@ -763,6 +782,8 @@ final class CatchupHlsRecovery {
             bytesRead = 0L;
             expectedLength = C.LENGTH_UNSET;
             transientRetryIndex = 0;
+            HlsDiagnostics.log("SEGMENT_REQUEST uri=" + safeUri(dataSpec.uri)
+                    + " position=" + dataSpec.position + " length=" + dataSpec.length);
             return openWithRecovery(dataSpec);
         }
 
@@ -778,6 +799,8 @@ final class CatchupHlsRecovery {
                     expectedLength = length == C.LENGTH_UNSET ? C.LENGTH_UNSET : bytesRead + length;
                     return length;
                 } catch (IOException error) {
+                    HlsDiagnostics.log("SEGMENT_OPEN_ERROR uri=" + safeUri(currentSpec.uri)
+                            + " sequence=" + segmentSequence + " " + describeHttpFailure(error));
                     if (isExpiredSegment(error) && expiredRetryIndex < RETRY_DELAYS_MS.length) {
                         // Replacing a segment after bytes have already been passed to the
                         // extractor would splice two different segments together.
@@ -797,8 +820,7 @@ final class CatchupHlsRecovery {
                             RecoveryController.SegmentReplacement replacement = controller.awaitUpdatedSegment(
                                     playlistUri, segmentSequence, failedUri, previousVersion,
                                     Math.max(2500L, waitMs));
-                            if (replacement != null) {
-                                currentSpec = currentSpec.buildUpon().setUri(replacement.uri).build();
+                            if (replacement != null) {                                currentSpec = currentSpec.buildUpon().setUri(replacement.uri).build();
                                 segmentBaseSpec = segmentBaseSpec.buildUpon()
                                         .setUri(replacement.uri)
                                         .build();
@@ -830,6 +852,9 @@ final class CatchupHlsRecovery {
         }
 
         private void retryRead(IOException error) throws IOException {
+            HlsDiagnostics.log("SEGMENT_READ_ERROR uri="
+                    + safeUri(segmentBaseSpec == null ? null : segmentBaseSpec.uri)
+                    + " bytesRead=" + bytesRead + " " + describeHttpFailure(error));
             if (!isTransient(error) || transientRetryIndex >= TRANSIENT_RETRY_DELAYS_MS.length) {
                 throw error;
             }
