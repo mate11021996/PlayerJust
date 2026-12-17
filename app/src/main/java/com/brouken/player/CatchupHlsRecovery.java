@@ -13,6 +13,7 @@ import androidx.media3.datasource.HttpDataSource;
 import androidx.media3.datasource.TransferListener;
 import androidx.media3.exoplayer.hls.HlsDataSourceFactory;
 import androidx.media3.exoplayer.hls.HlsMediaSource;
+import androidx.media3.exoplayer.hls.playlist.HlsMultivariantPlaylist;
 import androidx.media3.exoplayer.hls.playlist.DefaultHlsPlaylistTracker;
 import androidx.media3.exoplayer.hls.playlist.HlsPlaylistParserFactory;
 import androidx.media3.exoplayer.hls.playlist.HlsPlaylistTracker;
@@ -246,11 +247,7 @@ final class CatchupHlsRecovery {
 
         private void refreshPlaylistInBackground() {
             HlsPlaylistTracker currentTracker = tracker;
-            // Media3's HLS parser uses DataSource.getUri() as the playlist base URI.
-            // After an HTTP redirect this is the final response URI, and it is also
-            // the key used by DefaultHlsPlaylistTracker's playlist bundle map.
-            // The original DataSpec URI is retained separately for direct requests.
-            Uri trackerUri = activePlaylistUri;
+            Uri trackerUri = getTrackerPlaylistUri(currentTracker);
             if (currentTracker == null || trackerUri == null) return;
             try {
                 boolean hasSnapshot = currentTracker.getPlaylistSnapshot(trackerUri, true) != null;
@@ -261,6 +258,41 @@ final class CatchupHlsRecovery {
                 Log.w(TAG, "Background catch-up playlist refresh failed for "
                         + safeUri(trackerUri), error);
             }
+        }
+
+        /**
+         * Returns the exact URL used as a key by DefaultHlsPlaylistTracker.
+         *
+         * A direct media-playlist response is represented by a synthetic
+         * single-variant master playlist built from the final response URI.
+         * A media playlist reached from a master playlist stays keyed by the
+         * variant URL from that master playlist. Resolving against Media3's
+         * actual mediaPlaylistUrls handles both cases, including redirects.
+         */
+        private Uri getTrackerPlaylistUri(HlsPlaylistTracker currentTracker) {
+            if (currentTracker == null) return null;
+            HlsMultivariantPlaylist multivariantPlaylist = currentTracker.getMultivariantPlaylist();
+            if (multivariantPlaylist == null || multivariantPlaylist.mediaPlaylistUrls.isEmpty()) {
+                return activeMediaPlaylistRequestUri != null
+                        ? activeMediaPlaylistRequestUri : activePlaylistRequestUri;
+            }
+
+            Uri mediaRequestUri = activeMediaPlaylistRequestUri;
+            if (mediaRequestUri != null
+                    && multivariantPlaylist.mediaPlaylistUrls.contains(mediaRequestUri)) {
+                return mediaRequestUri;
+            }
+
+            if (multivariantPlaylist.mediaPlaylistUrls.size() == 1) {
+                return multivariantPlaylist.mediaPlaylistUrls.get(0);
+            }
+
+            Uri responseUri = activePlaylistUri;
+            if (responseUri != null
+                    && multivariantPlaylist.mediaPlaylistUrls.contains(responseUri)) {
+                return responseUri;
+            }
+            return mediaRequestUri != null ? mediaRequestUri : activePlaylistRequestUri;
         }
 
         private static final class BackgroundPlaylistRefreshRunnable implements Runnable {
@@ -503,35 +535,25 @@ final class CatchupHlsRecovery {
         }
 
         boolean requestPlaylistRefresh() {
-            Uri trackerUri = activePlaylistUri != null ? activePlaylistUri
-                    : (activeMediaPlaylistRequestUri != null
-                        ? activeMediaPlaylistRequestUri : activePlaylistRequestUri);
-            return requestPlaylistRefresh(trackerUri);
+            return requestPlaylistRefresh(getTrackerPlaylistUri(tracker));
         }
 
         boolean requestPlaylistRefresh(Uri playlistUri) {
             HlsPlaylistTracker currentTracker = tracker;
             Handler handler = trackerHandler;
-            // Media3 indexes playlist bundles by the request URI, not the final URI
-            // returned after an HTTP redirect. Passing the redirected timeshift URI
-            // makes DefaultHlsPlaylistTracker.refreshPlaylist() dereference a null bundle.
-            Uri trackerPlaylistUri = activePlaylistUri != null ? activePlaylistUri
-                    : (activeMediaPlaylistRequestUri != null
-                        ? activeMediaPlaylistRequestUri : activePlaylistRequestUri);
+            Uri trackerPlaylistUri = getTrackerPlaylistUri(currentTracker);
             if (trackerPlaylistUri == null) trackerPlaylistUri = playlistUri;
             if (currentTracker == null || handler == null || trackerPlaylistUri == null) {
                 return false;
             }
             final Uri refreshUri = trackerPlaylistUri;
-            Log.d(TAG, "Requesting Media3 playlist refresh using original URI: " + safeUri(refreshUri));
-            // HlsPlaylistTracker is owned by the player/application looper. Never call it
-            // directly from the segment loader thread.
+            Log.d(TAG, "Requesting Media3 playlist refresh using tracker URI: " + safeUri(refreshUri));
             return handler.post(() -> {
                 try {
                     currentTracker.getPlaylistSnapshot(refreshUri, true);
                     currentTracker.refreshPlaylist(refreshUri);
                 } catch (RuntimeException error) {
-                    Log.w(TAG, "Playlist refresh request failed for " + playlistUri, error);
+                    Log.w(TAG, "Playlist refresh request failed for " + safeUri(refreshUri), error);
                 }
             });
         }
