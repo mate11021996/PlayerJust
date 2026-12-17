@@ -244,6 +244,7 @@ final class CatchupHlsRecovery {
             Uri requestUri = activePlaylistRequestUri;
             if (currentTracker == null || requestUri == null) return;
             try {
+                HlsDiagnostics.log("TRACKER_REFRESH_ATTEMPT uri=" + safeUri(requestUri));
                 // Use the original URI registered by Media3, not the redirect target.
                 // Media3 ignores this call while the same playlist request is in flight.
                 currentTracker.refreshPlaylist(requestUri);
