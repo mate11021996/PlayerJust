@@ -75,6 +75,7 @@ import androidx.media3.common.TrackGroup;
 import androidx.media3.common.TrackSelectionOverride;
 import androidx.media3.common.TrackSelectionParameters;
 import androidx.media3.common.Tracks;
+import androidx.media3.common.Timeline;
 import androidx.media3.datasource.DefaultHttpDataSource;
 import androidx.media3.exoplayer.DefaultLoadControl;
 import androidx.media3.exoplayer.DefaultRenderersFactory;
@@ -1075,7 +1076,7 @@ public class PlayerActivity extends Activity {
             e.printStackTrace();
         }
 
-        if (resultCode == RESULT_OK && alive) {
+        if (resultCode == RESULT_OK && alive && requestCode != REQUEST_HLS_DIAGNOSTICS) {
             releasePlayer();
         }
 
@@ -1176,7 +1177,7 @@ public class PlayerActivity extends Activity {
 
         // Init here because onStart won't follow when app was only paused when file chooser was shown
         // (for example pop-up file chooser on tablets)
-        if (resultCode == RESULT_OK && alive) {
+        if (resultCode == RESULT_OK && alive && requestCode != REQUEST_HLS_DIAGNOSTICS) {
             initializePlayer();
         }
     }
@@ -1601,6 +1602,20 @@ public class PlayerActivity extends Activity {
             if (!isPlaying) {
                 PlayerActivity.locked = false;
             }
+        }
+
+        @Override
+        public void onTimelineChanged(Timeline timeline, int reason) {
+            HlsDiagnostics.log("TIMELINE_CHANGED reason=" + reason
+                    + " windows=" + timeline.getWindowCount()
+                    + " positionMs=" + (player != null ? player.getCurrentPosition() : -1)
+                    + " durationMs=" + (player != null ? player.getDuration() : -1));
+        }
+
+        @Override
+        public void onIsLoadingChanged(boolean isLoading) {
+            HlsDiagnostics.log("PLAYER_LOADING isLoading=" + isLoading
+                    + " positionMs=" + (player != null ? player.getCurrentPosition() : -1));
         }
 
         @SuppressLint("SourceLockedOrientationActivity")
