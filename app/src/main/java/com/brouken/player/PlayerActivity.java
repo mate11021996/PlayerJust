@@ -75,6 +75,7 @@ import androidx.media3.common.TrackGroup;
 import androidx.media3.common.TrackSelectionOverride;
 import androidx.media3.common.TrackSelectionParameters;
 import androidx.media3.common.Tracks;
+import androidx.media3.common.Timeline;
 import androidx.media3.datasource.DefaultHttpDataSource;
 import androidx.media3.exoplayer.DefaultLoadControl;
 import androidx.media3.exoplayer.DefaultRenderersFactory;
@@ -103,6 +104,8 @@ import com.getkeepsafe.taptargetview.TapTargetView;
 import com.google.android.material.snackbar.Snackbar;
 
 import java.io.File;
+import java.io.OutputStream;
+import java.io.IOException;
 import java.lang.reflect.Field;
 import java.util.ArrayList;
 import java.util.Collections;
@@ -148,6 +151,7 @@ public class PlayerActivity extends Activity {
     private static final int REQUEST_CHOOSER_VIDEO_MEDIASTORE = 20;
     private static final int REQUEST_CHOOSER_SUBTITLE_MEDIASTORE = 21;
     private static final int REQUEST_SETTINGS = 100;
+    private static final int REQUEST_HLS_DIAGNOSTICS = 301;
     private static final int REQUEST_SYSTEM_CAPTIONS = 200;
     public static final int CONTROLLER_TIMEOUT = 3500;
     private static final String ACTION_MEDIA_CONTROL = "media_control";
@@ -220,6 +224,7 @@ public class PlayerActivity extends Activity {
     @RequiresApi(api = Build.VERSION_CODES.O)
     @Override
     protected void onCreate(Bundle savedInstanceState) {
+        HlsDiagnostics.initialize(this);
         // Rotate ASAP, before super/inflating to avoid glitches with activity launch animation
         mPrefs = new Prefs(this);
         Utils.setOrientation(this, mPrefs.orientation);
@@ -576,9 +581,21 @@ public class PlayerActivity extends Activity {
         //exoBasicControls.setVisibility(View.GONE);
 
         exoSettings.setOnLongClickListener(view -> {
-            //askForScope(false, false);
-            Intent intent = new Intent(this, SettingsActivity.class);
-            startActivityForResult(intent, REQUEST_SETTINGS);
+            new AlertDialog.Builder(this)
+                    .setTitle("PlayerJust test tools")
+                    .setItems(new String[] { "Settings", "Export HLS diagnostics" },
+                            (dialog, which) -> {
+                                if (which == 0) {
+                                    Intent intent = new Intent(this, SettingsActivity.class);
+                                    startActivityForResult(intent, REQUEST_SETTINGS);
+                                } else {
+                                    Intent intent = new Intent(Intent.ACTION_CREATE_DOCUMENT);
+                                    intent.addCategory(Intent.CATEGORY_OPENABLE);
+                                    intent.setType("text/plain");
+                                    intent.putExtra(Intent.EXTRA_TITLE, "PlayerJust-HLS-diagnostics.txt");
+                                    startActivityForResult(intent, REQUEST_HLS_DIAGNOSTICS);
+                                }
+                            }).show();
             return true;
         });
 
@@ -1059,7 +1076,7 @@ public class PlayerActivity extends Activity {
             e.printStackTrace();
         }
 
-        if (resultCode == RESULT_OK && alive) {
+        if (resultCode == RESULT_OK && alive && requestCode != REQUEST_HLS_DIAGNOSTICS) {
             releasePlayer();
         }
 
@@ -1131,6 +1148,26 @@ public class PlayerActivity extends Activity {
                     e.printStackTrace();
                 }
             }
+        } else if (requestCode == REQUEST_HLS_DIAGNOSTICS) {
+            if (resultCode == RESULT_OK && data != null && data.getData() != null) {
+                try {
+                    File source = HlsDiagnostics.getLogFile();
+                    if (source == null || !source.exists()) {
+                        Toast.makeText(this, "No HLS diagnostic log yet", Toast.LENGTH_LONG).show();
+                    } else {
+                        try (java.io.FileInputStream input = new java.io.FileInputStream(source);
+                             OutputStream output = getContentResolver().openOutputStream(data.getData())) {
+                            if (output == null) throw new IOException("Cannot open selected destination");
+                            byte[] buffer = new byte[8192];
+                            int count;
+                            while ((count = input.read(buffer)) != -1) output.write(buffer, 0, count);
+                        }
+                        Toast.makeText(this, "HLS diagnostics exported", Toast.LENGTH_LONG).show();
+                    }
+                } catch (IOException error) {
+                    Toast.makeText(this, "Export failed: " + error.getMessage(), Toast.LENGTH_LONG).show();
+                }
+            }
         } else if (requestCode == REQUEST_SETTINGS) {
             mPrefs.loadUserPreferences();
             updateSubtitleStyle(this);
@@ -1140,7 +1177,7 @@ public class PlayerActivity extends Activity {
 
         // Init here because onStart won't follow when app was only paused when file chooser was shown
         // (for example pop-up file chooser on tablets)
-        if (resultCode == RESULT_OK && alive) {
+        if (resultCode == RESULT_OK && alive && requestCode != REQUEST_HLS_DIAGNOSTICS) {
             initializePlayer();
         }
     }
@@ -1567,9 +1604,27 @@ public class PlayerActivity extends Activity {
             }
         }
 
+        @Override
+        public void onTimelineChanged(Timeline timeline, int reason) {
+            HlsDiagnostics.log("TIMELINE_CHANGED reason=" + reason
+                    + " windows=" + timeline.getWindowCount()
+                    + " positionMs=" + (player != null ? player.getCurrentPosition() : -1)
+                    + " durationMs=" + (player != null ? player.getDuration() : -1));
+        }
+
+        @Override
+        public void onIsLoadingChanged(boolean isLoading) {
+            HlsDiagnostics.log("PLAYER_LOADING isLoading=" + isLoading
+                    + " positionMs=" + (player != null ? player.getCurrentPosition() : -1));
+        }
+
         @SuppressLint("SourceLockedOrientationActivity")
         @Override
         public void onPlaybackStateChanged(int state) {
+            HlsDiagnostics.log("PLAYER_STATE state=" + state
+                    + " positionMs=" + (player != null ? player.getCurrentPosition() : -1)
+                    + " durationMs=" + (player != null ? player.getDuration() : -1)
+                    + " isLoading=" + (player != null && player.isLoading()));
             // Clear the buffering overlay whenever Media3 becomes ready again.
             // This also restores the Play/Pause control after catch-up HLS recovery.
             if (state == Player.STATE_READY) {
@@ -1685,6 +1740,8 @@ public class PlayerActivity extends Activity {
 
         @Override
         public void onPlayerError(PlaybackException error) {
+            HlsDiagnostics.log("PLAYER_ERROR code=" + error.errorCode
+                    + " details=" + CatchupHlsRecovery.describeHttpFailure(error));
             updateLoading(false);
             if (error instanceof ExoPlaybackException) {
                 final ExoPlaybackException exoPlaybackException = (ExoPlaybackException) error;
