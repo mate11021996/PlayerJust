@@ -535,20 +535,24 @@ final class CatchupHlsRecovery {
         }
 
         boolean requestPlaylistRefresh() {
-            return requestPlaylistRefresh(getTrackerPlaylistUri(tracker));
+            return requestPlaylistRefresh(null);
         }
 
         boolean requestPlaylistRefresh(Uri playlistUri) {
             HlsPlaylistTracker currentTracker = tracker;
             Handler handler = trackerHandler;
-            Uri trackerPlaylistUri = getTrackerPlaylistUri(currentTracker);
-            if (trackerPlaylistUri == null) trackerPlaylistUri = playlistUri;
-            if (currentTracker == null || handler == null || trackerPlaylistUri == null) {
+            if (currentTracker == null || handler == null) {
                 return false;
             }
-            final Uri refreshUri = trackerPlaylistUri;
-            Log.d(TAG, "Requesting Media3 playlist refresh using tracker URI: " + safeUri(refreshUri));
+
+            // Resolve and use the tracker's URL on the playlist looper. The
+            // segment loader can call this method from a different thread.
             return handler.post(() -> {
+                Uri refreshUri = getTrackerPlaylistUri(currentTracker);
+                if (refreshUri == null) refreshUri = playlistUri;
+                if (refreshUri == null) return;
+                Log.d(TAG, "Requesting Media3 playlist refresh using tracker URI: "
+                        + safeUri(refreshUri));
                 try {
                     currentTracker.getPlaylistSnapshot(refreshUri, true);
                     currentTracker.refreshPlaylist(refreshUri);
