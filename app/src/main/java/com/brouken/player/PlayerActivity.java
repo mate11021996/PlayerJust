@@ -583,7 +583,7 @@ public class PlayerActivity extends Activity {
         exoSettings.setOnLongClickListener(view -> {
             new AlertDialog.Builder(this)
                     .setTitle("PlayerJust test tools")
-                    .setItems(new String[] { getString(R.string.settings), "Export HLS diagnostics" },
+                    .setItems(new String[] { "Settings", "Export HLS diagnostics" },
                             (dialog, which) -> {
                                 if (which == 0) {
                                     Intent intent = new Intent(this, SettingsActivity.class);
