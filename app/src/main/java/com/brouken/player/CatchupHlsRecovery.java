@@ -55,11 +55,14 @@ final class CatchupHlsRecovery {
 
         HlsDataSourceFactory hlsDataSourceFactory = dataType -> {
             DataSource source = growingDataSourceFactory.createDataSource();
+            HlsDiagnostics.log("HLS_DATA_SOURCE_CREATE dataType=" + dataType);
             if (dataType == C.DATA_TYPE_MANIFEST) {
                 return new PlaylistTrackingDataSource(source, controller, enableBackgroundPlaylistRefresh);
             }
-            if (enable404Recovery && dataType == C.DATA_TYPE_MEDIA) {
-                return new SegmentRetryDataSource(source, controller);
+            // HLS uses separate data types for media, initialization data and keys.
+            // A catch-up transport error can occur on any non-manifest request.
+            if (enable404Recovery) {
+                return new SegmentRetryDataSource(source, controller, dataType);
             }
             return source;
         };
@@ -216,6 +219,15 @@ final class CatchupHlsRecovery {
         private volatile DataSpec activePlaylistDataSpec;
         private volatile Uri activePlaylistRequestUri;
         private volatile Uri activePlaylistUri;
+        // Keep the first URL supplied by the IPTV portal. Some portals redirect it
+        // to a timeshift host with a short-lived lvtoken; refreshing that redirected
+        // URL forever can keep returning a stale token.
+        private volatile DataSpec initialPlaylistDataSpec;
+        private volatile Uri initialPlaylistRequestUri;
+        private volatile Uri initialMediaPlaylistResponseUri;
+        private volatile boolean initialRequestReturnedMediaPlaylist;
+        private volatile PlaylistSnapshot latestPlaylistSnapshot;
+        private volatile Uri latestPlaylistSnapshotUri;
         private final Map<String, PlaylistSnapshot> playlistSnapshots = new HashMap<>();
 
         private static final class PlaylistSnapshot {
@@ -307,7 +319,32 @@ final class CatchupHlsRecovery {
             return body.substring(start, end < 0 ? body.length() : end).trim();
         }
 
-        synchronized void onPlaylistLoaded(Uri uri, byte[] bytes) {
+        /**
+         * Token query values may rotate while the media-playlist identity stays the same.
+         * Keep all other query parameters so separate streams on the same endpoint do
+         * not collide in the recovery snapshot cache.
+         */
+        private static String playlistSnapshotKey(Uri uri) {
+            if (uri == null) return "";
+            Uri.Builder builder = uri.buildUpon().clearQuery().fragment(null);
+            java.util.Set<String> names = new java.util.TreeSet<>(uri.getQueryParameterNames());
+            for (String name : names) {
+                String lower = name.toLowerCase(java.util.Locale.ROOT);
+                if ("lvtoken".equals(lower) || "token".equals(lower)
+                        || "access_token".equals(lower) || "auth".equals(lower)
+                        || "signature".equals(lower) || "sig".equals(lower)
+                        || "expires".equals(lower) || "exp".equals(lower)
+                        || "jwt".equals(lower) || "session".equals(lower)) {
+                    continue;
+                }
+                for (String value : uri.getQueryParameters(name)) {
+                    builder.appendQueryParameter(name, value);
+                }
+            }
+            return builder.build().toString();
+        }
+
+        synchronized void onPlaylistLoaded(Uri requestUri, Uri uri, byte[] bytes) {
             if (uri == null || bytes == null || bytes.length == 0) return;
             String body = new String(bytes, StandardCharsets.UTF_8);
             if (!body.startsWith("#EXTM3U") || !body.contains("#EXTINF:")) {
@@ -315,6 +352,17 @@ final class CatchupHlsRecovery {
                         + ", startsWithM3u=" + body.startsWith("#EXTM3U")
                         + ", hasExtinf=" + body.contains("#EXTINF:"));
                 return;
+            }
+
+            // The first successful playlist request is the portal entry point. Record
+            // its redirect only when it directly returned a media playlist (not a master
+            // playlist with variant URLs).
+            if (!initialRequestReturnedMediaPlaylist && initialPlaylistRequestUri != null
+                    && initialPlaylistRequestUri.equals(requestUri)) {
+                initialRequestReturnedMediaPlaylist = true;
+                initialMediaPlaylistResponseUri = uri;
+                HlsDiagnostics.log("INITIAL_MEDIA_PLAYLIST_REDIRECT requestUri="
+                        + safeUri(requestUri) + " responseUri=" + safeUri(uri));
             }
 
             long mediaSequence = 0L;
@@ -346,9 +394,12 @@ final class CatchupHlsRecovery {
                 return;
             }
 
-            String key = uri.toString();
+            String key = playlistSnapshotKey(uri);
             playlistVersion++;
-            playlistSnapshots.put(key, new PlaylistSnapshot(playlistVersion, segments));
+            PlaylistSnapshot snapshot = new PlaylistSnapshot(playlistVersion, segments);
+            playlistSnapshots.put(key, snapshot);
+            latestPlaylistSnapshot = snapshot;
+            latestPlaylistSnapshotUri = uri;
             activePlaylistUri = uri;
             notifyAll();
             HlsDiagnostics.log("PLAYLIST_PARSED uri=" + safeUri(uri) + " mediaSequence=" + mediaSequence
@@ -390,8 +441,8 @@ final class CatchupHlsRecovery {
             // yet have completed its first manifest load when a segment returns 404.
             // Reuse the full original request when available; otherwise retry the
             // original .m3u8 URI with a plain GET through the same configured factory.
-            DataSpec requestSpec = activePlaylistDataSpec;
-            Uri requestUri = activePlaylistRequestUri;
+            DataSpec requestSpec = getFreshPlaylistRequestDataSpec();
+            Uri requestUri = requestSpec == null ? activePlaylistRequestUri : requestSpec.uri;
             if (requestSpec == null && requestUri != null) {
                 requestSpec = new DataSpec(requestUri);
             }
@@ -425,7 +476,7 @@ final class CatchupHlsRecovery {
                 // Parse relative segment URLs against the final response URI, but always
                 // repeat the original request DataSpec above (not the redirected URL).
                 Uri responseUri = source.getUri() != null ? source.getUri() : playlistUri;
-                onPlaylistLoaded(responseUri, playlistBytes);
+                onPlaylistLoaded(requestSpec.uri, responseUri, playlistBytes);
             } catch (IOException error) {
                 Log.w(TAG, "Direct playlist refresh failed for " + safeUri(playlistUri), error);
             } finally {
@@ -442,9 +493,14 @@ final class CatchupHlsRecovery {
                 throws IOException {
             long deadline = android.os.SystemClock.elapsedRealtime() + timeoutMs;
             long nextRefreshMs = 0L;
-            String key = playlistUri.toString();
+            String key = playlistSnapshotKey(playlistUri);
             while (true) {
                 PlaylistSnapshot snapshot = playlistSnapshots.get(key);
+                if ((snapshot == null || snapshot.version <= previousVersion)
+                        && latestPlaylistSnapshot != null
+                        && latestPlaylistSnapshot.version > previousVersion) {
+                    snapshot = latestPlaylistSnapshot;
+                }
                 if (snapshot != null && snapshot.version > previousVersion) {
                     Uri updatedUri = snapshot.segmentsBySequence.get(sequence);
                     if (updatedUri != null && !updatedUri.equals(failedUri)) {
@@ -496,7 +552,7 @@ final class CatchupHlsRecovery {
 
         synchronized long getPlaylistVersion(Uri playlistUri) {
             if (playlistUri == null) return playlistVersion;
-            PlaylistSnapshot snapshot = playlistSnapshots.get(playlistUri.toString());
+            PlaylistSnapshot snapshot = playlistSnapshots.get(playlistSnapshotKey(playlistUri));
             return snapshot == null ? playlistVersion : snapshot.version;
         }
 
@@ -509,12 +565,42 @@ final class CatchupHlsRecovery {
 
         void onPlaylistRequested(DataSpec dataSpec) {
             if (dataSpec == null || dataSpec.uri == null) return;
-            // This callback is used only by the HLS manifest data source. Keep the
-            // complete original request even for PHP endpoints such as live.php and
-            // timeshift.php; those URLs do not necessarily end in .m3u8.
+            // Keep the first portal request immutable. Later Media3 refreshes may use
+            // the redirected IP URL, and must not overwrite the URL that can issue a
+            // fresh portal token.
+            if (initialPlaylistDataSpec == null) {
+                initialPlaylistDataSpec = dataSpec;
+                initialPlaylistRequestUri = dataSpec.uri;
+            }
             activePlaylistDataSpec = dataSpec;
             activePlaylistRequestUri = dataSpec.uri;
-            Log.d(TAG, "Remembered original HLS playlist request: " + safeUri(dataSpec.uri));
+            Log.d(TAG, "Remembered HLS playlist request: " + safeUri(dataSpec.uri));
+        }
+
+        /**
+         * For a direct media-playlist redirect, renew the playlist through the original
+         * portal URL each time Media3 asks to reload the redirected media-playlist URL.
+         * The tracker still sees its own registered URI; only the HTTP request is routed
+         * through the portal entry point.
+         */
+        DataSpec getPlaylistRequestDataSpec(DataSpec requestedSpec) {
+            DataSpec initial = initialPlaylistDataSpec;
+            Uri initialUri = initialPlaylistRequestUri;
+            Uri redirectedUri = initialMediaPlaylistResponseUri;
+            if (initialRequestReturnedMediaPlaylist && initial != null && initialUri != null
+                    && redirectedUri != null && requestedSpec != null && requestedSpec.uri != null
+                    && !requestedSpec.uri.equals(initialUri)
+                    && playlistSnapshotKey(requestedSpec.uri).equals(playlistSnapshotKey(redirectedUri))) {
+                return initial;
+            }
+            return requestedSpec;
+        }
+
+        DataSpec getFreshPlaylistRequestDataSpec() {
+            if (initialRequestReturnedMediaPlaylist && initialPlaylistDataSpec != null) {
+                return initialPlaylistDataSpec;
+            }
+            return activePlaylistDataSpec;
         }
 
         boolean requestPlaylistRefresh() {
@@ -582,11 +668,16 @@ final class CatchupHlsRecovery {
             playlistPosition = 0;
             controller.onPlaylistRequested(dataSpec);
             HlsDiagnostics.log("PLAYLIST_REQUEST uri=" + safeUri(dataSpec.uri));
+            DataSpec upstreamDataSpec = controller.getPlaylistRequestDataSpec(dataSpec);
+            if (upstreamDataSpec != dataSpec) {
+                HlsDiagnostics.log("PLAYLIST_REFRESH_VIA_PORTAL trackerUri=" + safeUri(dataSpec.uri)
+                        + " portalUri=" + safeUri(upstreamDataSpec.uri));
+            }
 
             int retryIndex = 0;
             while (true) {
                 try {
-                    long openedLength = upstream.open(dataSpec);
+                    long openedLength = upstream.open(upstreamDataSpec);
                     ByteArrayOutputStream output = new ByteArrayOutputStream(
                             openedLength > 0 && openedLength < 1024 * 1024
                                     ? (int) openedLength : 8192);
@@ -619,7 +710,7 @@ final class CatchupHlsRecovery {
                             ? normalizeCatchupTargetDuration(bytes) : bytes;
                     playlistBytes = mediaPlaylistBytes;
                     playlistPosition = 0;                    Uri responseUri = upstream.getUri() != null ? upstream.getUri() : playlistUri;
-                    controller.onPlaylistLoaded(responseUri, mediaPlaylistBytes);
+                    controller.onPlaylistLoaded(playlistUri, responseUri, mediaPlaylistBytes);
                     HlsDiagnostics.log("PLAYLIST_RESPONSE requestUri=" + safeUri(playlistUri)
                             + " responseUri=" + safeUri(responseUri)
                             + " contentType=" + contentType(upstream.getResponseHeaders())
@@ -761,14 +852,16 @@ final class CatchupHlsRecovery {
 
         private final DataSource upstream;
         private final RecoveryController controller;
+        private final int dataType;
         private DataSpec segmentBaseSpec;
         private long bytesRead;
         private long expectedLength = C.LENGTH_UNSET;
         private int transientRetryIndex;
 
-        SegmentRetryDataSource(DataSource upstream, RecoveryController controller) {
+        SegmentRetryDataSource(DataSource upstream, RecoveryController controller, int dataType) {
             this.upstream = upstream;
             this.controller = controller;
+            this.dataType = dataType;
         }
 
         @Override
@@ -782,7 +875,7 @@ final class CatchupHlsRecovery {
             bytesRead = 0L;
             expectedLength = C.LENGTH_UNSET;
             transientRetryIndex = 0;
-            HlsDiagnostics.log("SEGMENT_REQUEST uri=" + safeUri(dataSpec.uri)
+            HlsDiagnostics.log("SEGMENT_REQUEST dataType=" + dataType + " uri=" + safeUri(dataSpec.uri)
                     + " position=" + dataSpec.position + " length=" + dataSpec.length);
             return openWithRecovery(dataSpec);
         }
@@ -797,6 +890,11 @@ final class CatchupHlsRecovery {
                 try {
                     long length = upstream.open(currentSpec);
                     expectedLength = length == C.LENGTH_UNSET ? C.LENGTH_UNSET : bytesRead + length;
+                    HlsDiagnostics.log("SEGMENT_OPENED dataType=" + dataType
+                            + " uri=" + safeUri(currentSpec.uri)
+                            + " responseUri=" + safeUri(upstream.getUri())
+                            + " length=" + length
+                            + " contentType=" + contentType(upstream.getResponseHeaders()));
                     return length;
                 } catch (IOException error) {
                     HlsDiagnostics.log("SEGMENT_OPEN_ERROR uri=" + safeUri(currentSpec.uri)
