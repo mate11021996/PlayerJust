@@ -156,7 +156,7 @@ final class CatchupHlsRecovery {
     }
 
     /** Records actionable transport details without writing URL query values or credentials. */
-    private static String describeHttpFailure(IOException error) {
+    static String describeHttpFailure(Throwable error) {
         StringBuilder details = new StringBuilder();
         Throwable current = error;
         int depth = 0;
@@ -171,7 +171,17 @@ final class CatchupHlsRecovery {
                 details.append(" contentType=").append(contentType(httpError.headerFields));
                 details.append(" responseBytes=")
                         .append(httpError.responseBody == null ? 0 : httpError.responseBody.length);
-            } else if (current.getMessage() != null) {
+                if (httpError.dataSpec != null) {
+                    details.append(" uri=").append(safeUri(httpError.dataSpec.uri));
+                }
+            } else if (current instanceof HttpDataSource.HttpDataSourceException) {
+                HttpDataSource.HttpDataSourceException dataError =
+                        (HttpDataSource.HttpDataSourceException) current;
+                if (dataError.dataSpec != null) {
+                    details.append(" uri=").append(safeUri(dataError.dataSpec.uri));
+                }
+            }
+            if (current.getMessage() != null) {
                 String message = current.getMessage().replaceAll("https?://\\S+", "[url]");
                 if (message.length() > 240) message = message.substring(0, 240);
                 details.append(" message=").append(message);
