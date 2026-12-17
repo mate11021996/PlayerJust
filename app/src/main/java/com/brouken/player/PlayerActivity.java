@@ -581,7 +581,7 @@ public class PlayerActivity extends Activity {
 
         exoSettings.setOnLongClickListener(view -> {
             new AlertDialog.Builder(this)
-                    .setTitle(R.string.settings)
+                    .setTitle("PlayerJust test tools")
                     .setItems(new String[] { getString(R.string.settings), "Export HLS diagnostics" },
                             (dialog, which) -> {
                                 if (which == 0) {
@@ -1606,6 +1606,10 @@ public class PlayerActivity extends Activity {
         @SuppressLint("SourceLockedOrientationActivity")
         @Override
         public void onPlaybackStateChanged(int state) {
+            HlsDiagnostics.log("PLAYER_STATE state=" + state
+                    + " positionMs=" + (player != null ? player.getCurrentPosition() : -1)
+                    + " durationMs=" + (player != null ? player.getDuration() : -1)
+                    + " isLoading=" + (player != null && player.isLoading()));
             // Clear the buffering overlay whenever Media3 becomes ready again.
             // This also restores the Play/Pause control after catch-up HLS recovery.
             if (state == Player.STATE_READY) {
@@ -1721,6 +1725,8 @@ public class PlayerActivity extends Activity {
 
         @Override
         public void onPlayerError(PlaybackException error) {
+            HlsDiagnostics.log("PLAYER_ERROR code=" + error.errorCode
+                    + " message=" + String.valueOf(error.getMessage()));
             updateLoading(false);
             if (error instanceof ExoPlaybackException) {
                 final ExoPlaybackException exoPlaybackException = (ExoPlaybackException) error;
