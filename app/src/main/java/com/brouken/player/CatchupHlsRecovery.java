@@ -253,7 +253,9 @@ final class CatchupHlsRecovery {
             Uri trackerUri = activePlaylistUri;
             if (currentTracker == null || trackerUri == null) return;
             try {
-                currentTracker.getPlaylistSnapshot(trackerUri, true);
+                boolean hasSnapshot = currentTracker.getPlaylistSnapshot(trackerUri, true) != null;
+                Log.i(TAG, "Refreshing active Catch-up HLS tracker: uri=" + safeUri(trackerUri)
+                        + ", snapshotAvailable=" + hasSnapshot);
                 currentTracker.refreshPlaylist(trackerUri);
             } catch (RuntimeException error) {
                 Log.w(TAG, "Background catch-up playlist refresh failed for "
