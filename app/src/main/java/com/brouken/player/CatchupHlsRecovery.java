@@ -225,8 +225,7 @@ final class CatchupHlsRecovery {
                         new BackgroundPlaylistRefreshRunnable(this, trackerHandler);
                 backgroundRefreshRunnable = runnable;
                 trackerHandler.postDelayed(runnable, BACKGROUND_REFRESH_INITIAL_DELAY_MS);
-                Log.i(TAG, "Started background catch-up playlist refresh every "
-                        + BACKGROUND_REFRESH_INTERVAL_MS + " ms");
+                HlsDiagnostics.log("BACKGROUND_REFRESH_STARTED intervalMs=" + BACKGROUND_REFRESH_INTERVAL_MS);
             }
         }
 
@@ -236,7 +235,7 @@ final class CatchupHlsRecovery {
             backgroundRefreshRunnable = null;
             if (handler != null && runnable != null) {
                 handler.removeCallbacks(runnable);
-                Log.i(TAG, "Stopped background catch-up playlist refresh");
+                HlsDiagnostics.log("BACKGROUND_REFRESH_STOPPED");
             }
         }
 
@@ -273,6 +272,14 @@ final class CatchupHlsRecovery {
                     handler.postDelayed(this, BACKGROUND_REFRESH_INTERVAL_MS);
                 }
             }
+        }
+
+        private static String tagValue(String body, String prefix) {
+            int start = body.indexOf(prefix);
+            if (start < 0) return "missing";
+            start += prefix.length();
+            int end = body.indexOf('\n', start);
+            return body.substring(start, end < 0 ? body.length() : end).trim();
         }
 
         synchronized void onPlaylistLoaded(Uri uri, byte[] bytes) {
@@ -320,8 +327,10 @@ final class CatchupHlsRecovery {
             playlistSnapshots.put(key, new PlaylistSnapshot(playlistVersion, segments));
             activePlaylistUri = uri;
             notifyAll();
-            Log.d(TAG, "Playlist loaded: uri=" + safeUri(uri) + ", sequence=" + mediaSequence
-                    + ", segments=" + segments.size() + ", version=" + playlistVersion);
+            HlsDiagnostics.log("PLAYLIST_PARSED uri=" + safeUri(uri) + " mediaSequence=" + mediaSequence
+                    + " segments=" + segments.size() + " version=" + playlistVersion
+                    + " targetDuration=" + tagValue(body, "#EXT-X-TARGETDURATION:")
+                    + " endList=" + body.contains("#EXT-X-ENDLIST"));
             startBackgroundPlaylistRefresh();
         }
 
@@ -550,6 +559,7 @@ final class CatchupHlsRecovery {
             playlistBytes = null;
             playlistPosition = 0;
             controller.onPlaylistRequested(dataSpec);
+            HlsDiagnostics.log("PLAYLIST_REQUEST uri=" + safeUri(dataSpec.uri));
 
             int retryIndex = 0;
             while (true) {
@@ -589,10 +599,10 @@ final class CatchupHlsRecovery {
                     playlistPosition = 0;
                     Uri responseUri = upstream.getUri() != null ? upstream.getUri() : playlistUri;
                     controller.onPlaylistLoaded(responseUri, mediaPlaylistBytes);
-                    Log.d(TAG, "Accepted complete HLS playlist: requestUri=" + safeUri(playlistUri)
-                            + ", responseUri=" + safeUri(responseUri)
-                            + ", contentType=" + contentType(upstream.getResponseHeaders())
-                            + ", bytes=" + bytes.length + ", retries=" + retryIndex);
+                    HlsDiagnostics.log("PLAYLIST_RESPONSE requestUri=" + safeUri(playlistUri)
+                            + " responseUri=" + safeUri(responseUri)
+                            + " contentType=" + contentType(upstream.getResponseHeaders())
+                            + " bytes=" + bytes.length + " retries=" + retryIndex);
                     return playlistBytes.length;
                 } catch (IOException error) {
                     boolean retryable = isTransient(error)
