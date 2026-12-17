@@ -1741,7 +1741,7 @@ public class PlayerActivity extends Activity {
         @Override
         public void onPlayerError(PlaybackException error) {
             HlsDiagnostics.log("PLAYER_ERROR code=" + error.errorCode
-                    + " message=" + String.valueOf(error.getMessage()));
+                    + " details=" + CatchupHlsRecovery.describeHttpFailure(error));
             updateLoading(false);
             if (error instanceof ExoPlaybackException) {
                 final ExoPlaybackException exoPlaybackException = (ExoPlaybackException) error;
