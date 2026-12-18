@@ -864,7 +864,7 @@ final class CatchupHlsRecovery {
      * Expired segment URLs trigger a fresh playlist request before another attempt.
      */
     private static final class SegmentRetryDataSource implements DataSource {
-        private static final long[] TRANSIENT_RETRY_DELAYS_MS = {300, 700, 1400};
+        private static final long[] TRANSIENT_RETRY_DELAYS_MS = {200, 500, 900};
 
         private final DataSource upstream;
         private final RecoveryController controller;
@@ -899,6 +899,7 @@ final class CatchupHlsRecovery {
         private long openWithRecovery(DataSpec firstSpec) throws IOException {
             DataSpec currentSpec = firstSpec;
             int expiredRetryIndex = 0;
+            int timeoutPlaylistRefreshAttempts = 0;
             Uri playlistUri = controller.activePlaylistUri;
             Long segmentSequence = controller.findSequenceForSegment(currentSpec.uri);
 
@@ -959,6 +960,33 @@ final class CatchupHlsRecovery {
                         closeQuietly(upstream);
                         sleepBeforeRetry(waitMs, "HLS segment open");
                         continue;
+                    }
+
+                    // Only after the normal same-URL retries fail, make one bounded
+                    // portal playlist refresh attempt. This reuses build 234's original
+                    // portal request (including its current token) and does not change
+                    // Media3's normal background playlist polling cadence.
+                    if (isTransient(error) && bytesRead == 0L && segmentSequence != null
+                            && playlistUri != null && timeoutPlaylistRefreshAttempts < 1) {
+                        timeoutPlaylistRefreshAttempts++;
+                        closeQuietly(upstream);
+                        long previousVersion = controller.getPlaylistVersion(playlistUri);
+                        RecoveryController.SegmentReplacement replacement =
+                                controller.awaitUpdatedSegment(playlistUri, segmentSequence,
+                                        currentSpec.uri, previousVersion, 2500L);
+                        if (replacement != null) {
+                            currentSpec = currentSpec.buildUpon().setUri(replacement.uri).build();
+                            segmentBaseSpec = segmentBaseSpec.buildUpon()
+                                    .setUri(replacement.uri)
+                                    .build();
+                            segmentSequence = replacement.sequence;
+                            transientRetryIndex = 0;
+                            HlsDiagnostics.log("SEGMENT_TIMEOUT_REFRESH_RETRY sequence="
+                                    + segmentSequence + " uri=" + safeUri(replacement.uri));
+                            continue;
+                        }
+                        HlsDiagnostics.log("SEGMENT_TIMEOUT_REFRESH_NO_REPLACEMENT sequence="
+                                + segmentSequence);
                     }
                     throw error;
                 }
