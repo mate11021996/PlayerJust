@@ -141,6 +141,17 @@ final class CatchupHlsRecovery {
         return false;
     }
 
+    private static boolean isForbidden(IOException error) {
+        Throwable current = error;
+        while (current != null) {
+            if (current instanceof HttpDataSource.InvalidResponseCodeException) {
+                return ((HttpDataSource.InvalidResponseCodeException) current).responseCode == 403;
+            }
+            current = current.getCause();
+        }
+        return false;
+    }
+
     private static boolean isExpiredSegment(IOException error) {
         Throwable current = error;
         while (current != null) {
@@ -406,7 +417,8 @@ final class CatchupHlsRecovery {
         }
 
         synchronized SegmentReplacement awaitUpdatedSegment(Uri playlistUri, long sequence, Uri failedUri,
-                                                              long previousVersion, long timeoutMs)
+                                                              long previousVersion, long timeoutMs,
+                                                              long refreshIntervalMs)
                 throws IOException {
             long deadline = android.os.SystemClock.elapsedRealtime() + timeoutMs;
             long nextRefreshMs = 0L;
@@ -450,7 +462,7 @@ final class CatchupHlsRecovery {
                     // Its bundle key is not guaranteed to match the redirected URI
                     // exposed by DataSource.getUri(), and Media3 1.6.0-rc02 can NPE
                     // when asked to refresh a URI that has no registered bundle.
-                    nextRefreshMs = now + 750L;
+                    nextRefreshMs = now + refreshIntervalMs;
                 }
 
                 try {
@@ -785,7 +797,8 @@ final class CatchupHlsRecovery {
                         if (segmentSequence != null && playlistUri != null) {
                             RecoveryController.SegmentReplacement replacement = controller.awaitUpdatedSegment(
                                     playlistUri, segmentSequence, failedUri, previousVersion,
-                                    Math.max(2500L, waitMs));
+                                    isForbidden(error) ? 900L : Math.max(2500L, waitMs),
+                                    isForbidden(error) ? 300L : 750L);
                             if (replacement != null) {
                                 currentSpec = currentSpec.buildUpon().setUri(replacement.uri).build();
                                 segmentBaseSpec = segmentBaseSpec.buildUpon()
