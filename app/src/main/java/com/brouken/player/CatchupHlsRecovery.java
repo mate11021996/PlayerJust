@@ -716,6 +716,12 @@ final class CatchupHlsRecovery {
                                         + contentType(upstream.getResponseHeaders()) + ")");
                     }
 
+                    // Read-only analysis of the original catch-up manifest. The same bytes
+                    // continue through the existing normalization and Media3 pipeline.
+                    if (normalizeTargetDuration) {
+                        HlsDiagnostics.analyzePlaylist(bytes);
+                    }
+
                     byte[] mediaPlaylistBytes = normalizeTargetDuration
                             ? normalizeCatchupTargetDuration(bytes) : bytes;
                     playlistBytes = mediaPlaylistBytes;
