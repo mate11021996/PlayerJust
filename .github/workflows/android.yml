@@ -1,25 +1,42 @@
-name: Android CI
+name: PlayerJust 0.220 Experimental CI
 
 on:
   push:
-    branches: [master]
+    branches: [experimental/playerjust-0220]
   pull_request:
-    branches: [master]
+    branches: [experimental/playerjust-0220]
 
 jobs:
   build:
     runs-on: ubuntu-latest
-
     steps:
       - uses: actions/checkout@v7
         with:
           submodules: recursive
-      - name: set up JDK 21
+
+      - name: Set up JDK 21
         uses: actions/setup-java@v5
         with:
           distribution: temurin
           java-version: 21
+          cache: gradle
+
       - name: Grant execute permission for gradlew
         run: chmod +x gradlew
-      - name: Build with Gradle
+
+      - name: Build all variants
         run: ./gradlew build
+
+      - name: Assemble installable debug APKs
+        run: ./gradlew assembleLatestUniversalDebug assembleLegacyUniversalDebug
+
+      - name: Show generated APKs
+        run: find app/build/outputs/apk -type f -name '*.apk' -print
+
+      - name: Upload test APKs
+        uses: actions/upload-artifact@v4
+        with:
+          name: PlayerJust-0.220-experimental
+          path: app/build/outputs/apk/**/*.apk
+          if-no-files-found: error
+          retention-days: 14

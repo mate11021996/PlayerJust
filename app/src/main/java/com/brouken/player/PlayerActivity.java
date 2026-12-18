@@ -76,6 +76,7 @@ import androidx.media3.common.TrackSelectionOverride;
 import androidx.media3.common.TrackSelectionParameters;
 import androidx.media3.common.Tracks;
 import androidx.media3.datasource.DefaultHttpDataSource;
+import androidx.media3.exoplayer.DefaultLoadControl;
 import androidx.media3.exoplayer.DefaultRenderersFactory;
 import androidx.media3.exoplayer.ExoPlaybackException;
 import androidx.media3.exoplayer.ExoPlayer;
@@ -131,6 +132,8 @@ public class PlayerActivity extends Activity {
     public BrightnessControl mBrightnessControl;
     public static boolean haveMedia;
     private boolean videoLoading;
+    // Counts automatic catch-up source recoveries; reset only when a new item is initialized.
+    private long catchupRecoveryAttempts = 0;
     public static boolean controllerVisible;
     public static boolean controllerVisibleFully;
     public static Snackbar snackbar;
@@ -876,10 +879,11 @@ public class PlayerActivity extends Activity {
                     if (playerView.keySeekStart == -1) {
                         playerView.keySeekStart = pos;
                     }
+                    // Each key-down/repeat advances exactly 10 seconds backward.
                     long seekTo = pos - 10_000;
                     if (seekTo < 0)
                         seekTo = 0;
-                    player.setSeekParameters(SeekParameters.PREVIOUS_SYNC);
+                    player.setSeekParameters(SeekParameters.EXACT);
                     player.seekTo(seekTo);
                     final String message = Utils.formatMilisSign(seekTo - playerView.keySeekStart) + "\n" + Utils.formatMilis(seekTo);
                     playerView.setCustomErrorMessage(message);
@@ -897,11 +901,12 @@ public class PlayerActivity extends Activity {
                     if (playerView.keySeekStart == -1) {
                         playerView.keySeekStart = pos;
                     }
+                    // Each key-down/repeat advances exactly 10 seconds forward.
                     long seekTo = pos + 10_000;
                     long seekMax = player.getDuration();
                     if (seekMax != C.TIME_UNSET && seekTo > seekMax)
                         seekTo = seekMax;
-                    PlayerActivity.player.setSeekParameters(SeekParameters.NEXT_SYNC);
+                    player.setSeekParameters(SeekParameters.EXACT);
                     player.seekTo(seekTo);
                     final String message = Utils.formatMilisSign(seekTo - playerView.keySeekStart) + "\n" + Utils.formatMilis(seekTo);
                     playerView.setCustomErrorMessage(message);
@@ -1177,6 +1182,7 @@ public class PlayerActivity extends Activity {
     }
 
     public void initializePlayer() {
+        catchupRecoveryAttempts = 0;
         boolean isNetworkUri = Utils.isSupportedNetworkUri(mPrefs.mediaUri);
         haveMedia = mPrefs.mediaUri != null;
 
@@ -1232,16 +1238,48 @@ public class PlayerActivity extends Activity {
                 .setTrackSelector(trackSelector)
                 .setMediaSourceFactory(new DefaultMediaSourceFactory(this, extractorsFactory));
 
-        if (haveMedia && isNetworkUri) {
-            if (mPrefs.mediaUri.getScheme().toLowerCase().startsWith("http")) {
-                HashMap<String, String> headers = new HashMap<>();
-                String userInfo = mPrefs.mediaUri.getUserInfo();
-                if (userInfo != null && userInfo.length() > 0 && userInfo.contains(":")) {
-                    headers.put("Authorization", "Basic " + Base64.encodeToString(userInfo.getBytes(), Base64.NO_WRAP));
-                    DefaultHttpDataSource.Factory defaultHttpDataSourceFactory = new DefaultHttpDataSource.Factory();
-                    defaultHttpDataSourceFactory.setDefaultRequestProperties(headers);
-                    playerBuilder.setMediaSourceFactory(new DefaultMediaSourceFactory(defaultHttpDataSourceFactory, extractorsFactory));
+        if (haveMedia && isNetworkUri
+                && mPrefs.mediaUri.getScheme() != null
+                && mPrefs.mediaUri.getScheme().toLowerCase(Locale.ROOT).startsWith("http")) {
+            HashMap<String, String> headers = new HashMap<>();
+            String userInfo = mPrefs.mediaUri.getUserInfo();
+            if (userInfo != null && userInfo.length() > 0 && userInfo.contains(":")) {
+                headers.put("Authorization", "Basic " + Base64.encodeToString(userInfo.getBytes(), Base64.NO_WRAP));
+            }
+            DefaultHttpDataSource.Factory httpDataSourceFactory = new DefaultHttpDataSource.Factory();
+            if (!headers.isEmpty()) {
+                httpDataSourceFactory.setDefaultRequestProperties(headers);
+            }
+            // Inspect Stalker playlists, but pass ordinary live playlists through unchanged.
+            GrowingHlsDataSource.Factory growingDataSourceFactory =
+                    new GrowingHlsDataSource.Factory(httpDataSourceFactory,
+                            isLikelyCatchupUrl(), isLikelyStalkerHlsUrl());
+            String mediaPath = mPrefs.mediaUri.getPath();
+            boolean isHlsSource = isLikelyStalkerHlsUrl()
+                    || MimeTypes.APPLICATION_M3U8.equals(mPrefs.mediaType)
+                    || (mediaPath != null && mediaPath.toLowerCase(Locale.ROOT).endsWith(".m3u8"));
+            if (isHlsSource) {
+                boolean catchupHlsSource = isLikelyCatchupUrl();
+                if (catchupHlsSource) {
+                    // Keep a one-minute forward reserve and allow it to grow to two
+                    // minutes. Media3 still downloads through its normal HLS loader;
+                    // there is no duplicate prefetch connection to the IPTV server.
+                    DefaultLoadControl catchupLoadControl = new DefaultLoadControl.Builder()
+                            .setBufferDurationsMs(60_000, 120_000, 4_000, 8_000)
+                            .build();
+                    playerBuilder.setLoadControl(catchupLoadControl);
                 }
+
+                // Keep HLS segment recovery below Media3's source/player layer for all
+                // network HLS streams. Catch-up HLS additionally refreshes its playlist
+                // proactively in the background. MPEG-TS and other non-HLS sources are
+                // untouched.
+                playerBuilder.setMediaSourceFactory(
+                        CatchupHlsRecovery.createFactory(
+                                growingDataSourceFactory, true, catchupHlsSource));
+            } else {
+                playerBuilder.setMediaSourceFactory(new DefaultMediaSourceFactory(
+                        growingDataSourceFactory, extractorsFactory));
             }
         }
 
@@ -1293,9 +1331,16 @@ public class PlayerActivity extends Activity {
             }
             updatebuttonAspectRatioIcon();
 
+            Uri playbackUri = getPlaybackUri();
             MediaItem.Builder mediaItemBuilder = new MediaItem.Builder()
-                    .setUri(mPrefs.mediaUri)
-                    .setMimeType(mPrefs.mediaType);
+                    .setUri(playbackUri)
+                    .setMimeType(isPhpTimeshiftUrl() ? MimeTypes.APPLICATION_M3U8 : mPrefs.mediaType);
+            if (isLikelyCatchupUrl()) {
+                // Keep catch-up playback at the beginning of the growing EVENT playlist.
+                mediaItemBuilder.setLiveConfiguration(new MediaItem.LiveConfiguration.Builder()
+                        .setTargetOffsetMs(7L * 24L * 60L * 60L * 1000L)
+                        .build());
+            }
             String title;
             if (apiTitle != null) {
                 title = apiTitle;
@@ -1426,6 +1471,88 @@ public class PlayerActivity extends Activity {
         updateButtons(false);
     }
 
+    /**
+     * Xtream-compatible panels expose PHP timeshift as HLS when extension=m3u8
+     * is supplied. The stored URI is left unchanged.
+     */
+    private boolean isPhpTimeshiftUrl() {
+        if (mPrefs == null || mPrefs.mediaUri == null) return false;
+        String path = mPrefs.mediaUri.getPath();
+        return path != null && path.toLowerCase(Locale.ROOT).endsWith("/timeshift.php")
+                && mPrefs.mediaUri.getQueryParameter("username") != null
+                && mPrefs.mediaUri.getQueryParameter("password") != null
+                && mPrefs.mediaUri.getQueryParameter("stream") != null
+                && mPrefs.mediaUri.getQueryParameter("start") != null
+                && mPrefs.mediaUri.getQueryParameter("duration") != null;
+    }
+
+    private Uri getPlaybackUri() {
+        Uri original = mPrefs.mediaUri;
+        if (!isPhpTimeshiftUrl()) return original;
+        String extension = original.getQueryParameter("extension");
+        if (extension != null && !extension.isEmpty()) return original;
+        return original.buildUpon().appendQueryParameter("extension", "m3u8").build();
+    }
+
+    private boolean isLikelyCatchupUrl() {
+        if (mPrefs == null || mPrefs.mediaUri == null
+                || !Utils.isSupportedNetworkUri(mPrefs.mediaUri)) return false;
+
+        Uri uri = mPrefs.mediaUri;
+        String url = uri.toString().toLowerCase(Locale.ROOT);
+        String path = uri.getPath() == null ? "" : uri.getPath().toLowerCase(Locale.ROOT);
+
+        if (url.contains("timeshift") || url.contains("catchup")
+                || url.contains("catch-up") || url.contains("archive")
+                || url.contains("playback") || path.contains("/timeshift/")
+                || path.contains("/archive/")) {
+            return true;
+        }
+
+        String[] catchupKeys = {"start", "utc", "lutc", "duration",
+                "archive", "timeshift", "catchup", "shift"};
+        for (String key : catchupKeys) {
+            if (uri.getQueryParameter(key) != null) return true;
+        }
+
+        String command = uri.getQueryParameter("cmd");
+        if (command != null) {
+            String decodedCommand = command.toLowerCase(Locale.ROOT);
+            if (decodedCommand.contains("timeshift") || decodedCommand.contains("archive")
+                    || decodedCommand.contains("catchup") || decodedCommand.contains("utc=")
+                    || decodedCommand.contains("lutc=") || decodedCommand.contains("start=")
+                    || decodedCommand.contains("duration=")) {
+                return true;
+            }
+        }
+
+        String lastSegment = path.substring(path.lastIndexOf('/') + 1);
+        // A standalone real_id is intentionally not treated as catch-up.
+        return lastSegment.matches(".*index[-_][0-9]{8,}[-_][0-9]+\\.m3u8");
+    }
+
+    /**
+     * Identify Stalker Portal HLS URLs. The data source verifies the response
+     * content before it inspects or rewrites any playlist.
+     */
+    private boolean isLikelyStalkerHlsUrl() {
+        if (mPrefs == null || mPrefs.mediaUri == null
+                || !Utils.isSupportedNetworkUri(mPrefs.mediaUri)) return false;
+        Uri uri = mPrefs.mediaUri;
+        String url = uri.toString().toLowerCase(Locale.ROOT);
+        String path = uri.getPath() == null ? "" : uri.getPath().toLowerCase(Locale.ROOT);
+        return path.contains("stalker_portal")
+                || path.endsWith("/play/live.php")
+                || path.endsWith("/play/timeshift.php")
+                || path.endsWith("/timeshift.php")
+                || "m3u8".equalsIgnoreCase(uri.getQueryParameter("extension"))
+                || uri.getQueryParameter("mac") != null
+                || uri.getQueryParameter("stb") != null
+                || (uri.getQueryParameter("type") != null
+                    && uri.getQueryParameter("action") != null)
+                || url.contains("real_id=");
+    }
+
     private class PlayerListener implements Player.Listener {
         @Override
         public void onAudioSessionIdChanged(int audioSessionId) {
@@ -1474,6 +1601,12 @@ public class PlayerActivity extends Activity {
         @SuppressLint("SourceLockedOrientationActivity")
         @Override
         public void onPlaybackStateChanged(int state) {
+            // Clear the buffering overlay whenever Media3 becomes ready again.
+            // This also restores the Play/Pause control after catch-up HLS recovery.
+            if (state == Player.STATE_READY) {
+                updateLoading(false);
+            }
+
             boolean isNearEnd = false;
             final long duration = player.getDuration();
             if (duration != C.TIME_UNSET) {
@@ -1587,6 +1720,9 @@ public class PlayerActivity extends Activity {
             if (error instanceof ExoPlaybackException) {
                 final ExoPlaybackException exoPlaybackException = (ExoPlaybackException) error;
                 if (exoPlaybackException.type == ExoPlaybackException.TYPE_SOURCE) {
+                    if (isLikelyCatchupUrl() && recoverCatchupPlayback()) {
+                        return;
+                    }
                     releasePlayer(false);
                     return;
                 }
@@ -1597,6 +1733,51 @@ public class PlayerActivity extends Activity {
                 }
             }
         }
+    }
+
+    /**
+     * Recreates the catch-up media source after a fatal HLS source error.
+     * Recreating the source makes Media3 request the playlist again, while
+     * keeping the current playback position. Retries continue with a capped
+     * delay for this item; they stop naturally when the player/activity closes.
+     *
+     * This deliberately applies only to recognized catch-up URLs. Normal live
+     * channels and local files keep the original error handling.
+     */
+    private boolean recoverCatchupPlayback() {
+        if (player == null || mPrefs.mediaUri == null || playerView == null
+                || isFinishing() || isDestroyed()) {
+            return false;
+        }
+
+        final long resumePositionMs = Math.max(0L, player.getCurrentPosition());
+        final boolean shouldResume = player.getPlayWhenReady();
+        final MediaItem retryItem = player.getCurrentMediaItem() != null
+                ? player.getCurrentMediaItem()
+                : MediaItem.fromUri(mPrefs.mediaUri);
+
+        catchupRecoveryAttempts++;
+        // Fast recovery: 250 ms, 500 ms, 1 s, 2 s, then at most 3 s.
+        // The cap still avoids continuously hammering an IPTV server.
+        final long delayMs = Math.min(250L << Math.min(catchupRecoveryAttempts - 1, 4), 3000L);
+        updateLoading(true);
+
+        playerView.postDelayed(() -> {
+            if (player == null || playerView == null || isFinishing() || isDestroyed()) {
+                return;
+            }
+            try {
+                player.setMediaItem(retryItem, resumePositionMs);
+                player.prepare();
+                player.setPlayWhenReady(shouldResume);
+            } catch (Exception e) {
+                e.printStackTrace();
+                // Let the normal player error path decide whether another
+                // catch-up recovery is possible.
+                releasePlayer(false);
+            }
+        }, delayMs);
+        return true;
     }
 
     private void enableRotation() {
