@@ -18,6 +18,8 @@ import androidx.media3.exoplayer.hls.playlist.HlsPlaylistParserFactory;
 import androidx.media3.exoplayer.hls.playlist.HlsPlaylistTracker;
 import androidx.media3.exoplayer.upstream.CmcdConfiguration;
 import androidx.media3.exoplayer.upstream.LoadErrorHandlingPolicy;
+import androidx.media3.exoplayer.util.ReleasableExecutor;
+import com.google.common.base.Supplier;
 
 import java.io.ByteArrayOutputStream;
 import java.io.EOFException;
@@ -67,12 +69,14 @@ final class CatchupHlsRecovery {
         HlsMediaSource.Factory factory = new HlsMediaSource.Factory(hlsDataSourceFactory);
         if (enable404Recovery) {
             factory.setPlaylistTrackerFactory(
-                    (dataSourceFactory, loadErrorHandlingPolicy, playlistParserFactory, cmcdConfiguration) -> {
+                    (dataSourceFactory, loadErrorHandlingPolicy, playlistParserFactory, cmcdConfiguration,
+                     downloadExecutorSupplier) -> {
                         HlsPlaylistTracker delegate = DefaultHlsPlaylistTracker.FACTORY.createTracker(
                                 dataSourceFactory,
                                 loadErrorHandlingPolicy,
                                 playlistParserFactory,
-                                cmcdConfiguration);
+                                cmcdConfiguration,
+                                downloadExecutorSupplier);
                         HlsPlaylistTracker lifecycleAwareTracker = (HlsPlaylistTracker) Proxy.newProxyInstance(
                                 HlsPlaylistTracker.class.getClassLoader(),
                                 new Class<?>[] {HlsPlaylistTracker.class},
