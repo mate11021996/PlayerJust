@@ -180,8 +180,8 @@ final class CatchupHlsRecovery {
     }
 
     private static final class RecoveryController {
-        private static final long BACKGROUND_REFRESH_INTERVAL_MS = 5000L;
-        private static final long BACKGROUND_REFRESH_INITIAL_DELAY_MS = 1500L;
+        private static final long BACKGROUND_REFRESH_INTERVAL_MS = 2000L;
+        private static final long BACKGROUND_REFRESH_INITIAL_DELAY_MS = 700L;
 
         private final boolean enableBackgroundPlaylistRefresh;
         private volatile BackgroundPlaylistRefreshRunnable backgroundRefreshRunnable;
@@ -458,6 +458,38 @@ final class CatchupHlsRecovery {
                 } catch (InterruptedException interrupted) {
                     Thread.currentThread().interrupt();
                     throw new IOException("Interrupted while waiting for refreshed HLS playlist", interrupted);
+                }
+            }
+        }
+
+        synchronized SegmentReplacement awaitChangedSegmentUri(Uri playlistUri, long sequence,
+                                                                      Uri failedUri, long timeoutMs)
+                throws IOException {
+            long deadline = android.os.SystemClock.elapsedRealtime() + timeoutMs;
+            long nextRefreshMs = 0L;
+            String key = playlistUri.toString();
+            while (true) {
+                PlaylistSnapshot snapshot = playlistSnapshots.get(key);
+                if (snapshot != null) {
+                    Uri updatedUri = snapshot.segmentsBySequence.get(sequence);
+                    if (updatedUri != null && !updatedUri.equals(failedUri)) {
+                        Log.i(TAG, "Transient segment failure recovered with refreshed URL for sequence "
+                                + sequence + ": " + safeUri(updatedUri));
+                        return new SegmentReplacement(sequence, updatedUri);
+                    }
+                }
+                long now = android.os.SystemClock.elapsedRealtime();
+                long remaining = deadline - now;
+                if (remaining <= 0L) return null;
+                if (now >= nextRefreshMs) {
+                    fetchPlaylistDirectly(playlistUri);
+                    nextRefreshMs = now + 300L;
+                }
+                try {
+                    wait(Math.min(remaining, 200L));
+                } catch (InterruptedException interrupted) {
+                    Thread.currentThread().interrupt();
+                    throw new IOException("Interrupted while refreshing HLS playlist after timeout", interrupted);
                 }
             }
         }
@@ -758,6 +790,7 @@ final class CatchupHlsRecovery {
         private long openWithRecovery(DataSpec firstSpec) throws IOException {
             DataSpec currentSpec = firstSpec;
             int expiredRetryIndex = 0;
+            int timeoutRefreshIndex = 0;
             Uri playlistUri = controller.activePlaylistUri;
             Long segmentSequence = controller.findSequenceForSegment(currentSpec.uri);
 
@@ -812,6 +845,26 @@ final class CatchupHlsRecovery {
                         closeQuietly(upstream);
                         sleepBeforeRetry(waitMs, "HLS segment open");
                         continue;
+                    }
+
+                    // If repeated open timeouts persist before any bytes reach Media3,
+                    // refresh the original catch-up playlist and retry this same sequence
+                    // only when the provider publishes a different segment URL.
+                    if (isTransient(error) && bytesRead == 0L && segmentSequence != null
+                            && playlistUri != null && timeoutRefreshIndex < 2) {
+                        timeoutRefreshIndex++;
+                        closeQuietly(upstream);
+                        RecoveryController.SegmentReplacement replacement =
+                                controller.awaitChangedSegmentUri(playlistUri, segmentSequence,
+                                        currentSpec.uri, 1800L);
+                        if (replacement != null) {
+                            currentSpec = currentSpec.buildUpon().setUri(replacement.uri).build();
+                            segmentBaseSpec = segmentBaseSpec.buildUpon().setUri(replacement.uri).build();
+                            transientRetryIndex = 0;
+                            Log.i(TAG, "Retrying timed-out HLS segment with refreshed URL, sequence="
+                                    + replacement.sequence);
+                            continue;
+                        }
                     }
                     throw error;
                 }
