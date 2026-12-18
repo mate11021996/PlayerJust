@@ -43,7 +43,7 @@ final class CatchupHlsRecovery {
     private static final String TAG = "CatchupHlsRecovery";
     // Keep the retry window shorter than the old 4.2-second sequence.
     // The live playlist is refreshed independently by Media3's tracker.
-    private static final long[] RETRY_DELAYS_MS = {150, 300, 600, 1000};
+    private static final long[] RETRY_DELAYS_MS = {500, 1000, 1800};
     private CatchupHlsRecovery() {}
 
     static HlsMediaSource.Factory createFactory(
@@ -450,7 +450,7 @@ final class CatchupHlsRecovery {
                     // Its bundle key is not guaranteed to match the redirected URI
                     // exposed by DataSource.getUri(), and Media3 1.6.0-rc02 can NPE
                     // when asked to refresh a URI that has no registered bundle.
-                    nextRefreshMs = now + 750L;
+                    nextRefreshMs = now + 300L;
                 }
 
                 try {
@@ -785,7 +785,7 @@ final class CatchupHlsRecovery {
                         if (segmentSequence != null && playlistUri != null) {
                             RecoveryController.SegmentReplacement replacement = controller.awaitUpdatedSegment(
                                     playlistUri, segmentSequence, failedUri, previousVersion,
-                                    Math.max(2500L, waitMs));
+                                    Math.max(750L, waitMs));
                             if (replacement != null) {
                                 currentSpec = currentSpec.buildUpon().setUri(replacement.uri).build();
                                 segmentBaseSpec = segmentBaseSpec.buildUpon()
