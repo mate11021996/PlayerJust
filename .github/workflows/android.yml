@@ -1,6 +1,7 @@
 name: PlayerJust 0.220 Experimental CI
 
 on:
+  workflow_dispatch:
   push:
     branches: [experimental/playerjust-0220]
   pull_request:
