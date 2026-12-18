@@ -43,7 +43,7 @@ final class CatchupHlsRecovery {
     private static final String TAG = "CatchupHlsRecovery";
     // Keep the retry window shorter than the old 4.2-second sequence.
     // The live playlist is refreshed independently by Media3's tracker.
-    private static final long[] RETRY_DELAYS_MS = {500, 1000, 1800};
+    private static final long[] RETRY_DELAYS_MS = {250, 500, 900};
     private CatchupHlsRecovery() {}
 
     static HlsMediaSource.Factory createFactory(
