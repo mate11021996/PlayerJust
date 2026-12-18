@@ -123,7 +123,6 @@ final class HlsDiagnostics {
 
         StringBuilder samples = new StringBuilder("[");
         int sampleCount = durationsMillis.size();
-        int shown = Math.min(sampleCount, 80);
         if (sampleCount <= 80) {
             for (int i = 0; i < sampleCount; i++) {
                 if (i > 0) samples.append(", ");
@@ -142,8 +141,8 @@ final class HlsDiagnostics {
         }
         samples.append(']');
 
-        log("HLS_SEGMENT_ANALYSIS mediaSequence=" + (mediaSequence >= 0 ? mediaSequence : "unknown")
-                + " targetDurationSeconds=" + (targetDurationSeconds >= 0 ? targetDurationSeconds : "unknown")
+        log("HLS_SEGMENT_ANALYSIS mediaSequence=" + (mediaSequence >= 0 ? Long.toString(mediaSequence) : "unknown")
+                + " targetDurationSeconds=" + (targetDurationSeconds >= 0 ? Long.toString(targetDurationSeconds) : "unknown")
                 + " segmentCount=" + sampleCount
                 + " totalSeconds=" + formatSeconds(totalMillis)
                 + " minSeconds=" + formatSeconds(minMillis)
