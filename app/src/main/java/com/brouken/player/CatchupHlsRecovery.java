@@ -218,7 +218,7 @@ final class CatchupHlsRecovery {
     }
 
     private static final class RecoveryController {
-        private static final long BACKGROUND_REFRESH_INTERVAL_MS = 5000L;
+        private static final long BACKGROUND_REFRESH_INTERVAL_MS = 3500L;
         private static final long BACKGROUND_REFRESH_INITIAL_DELAY_MS = 1500L;
 
         private final boolean enableBackgroundPlaylistRefresh;
