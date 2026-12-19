@@ -420,8 +420,10 @@ final class CatchupHlsRecovery {
             latestPlaylistSnapshotUri = uri;
             activePlaylistUri = uri;
             notifyAll();
-            long lastSequence = segments.isEmpty() ? mediaSequence : segments.keySet().stream()
-                    .mapToLong(Long::longValue).max().orElse(mediaSequence);
+            long lastSequence = mediaSequence;
+            for (Long sequenceNumber : segments.keySet()) {
+                if (sequenceNumber != null && sequenceNumber > lastSequence) lastSequence = sequenceNumber;
+            }
             HlsDiagnostics.log("PLAYLIST_PARSED uri=" + safeUri(uri) + " mediaSequence=" + mediaSequence
                     + " segments=" + segments.size() + " version=" + playlistVersion
                     + " previousVersion=" + (previousSnapshot == null ? -1 : previousSnapshot.version)
