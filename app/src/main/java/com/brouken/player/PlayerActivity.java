@@ -1285,7 +1285,7 @@ public class PlayerActivity extends Activity {
                     // minutes. Media3 still downloads through its normal HLS loader;
                     // there is no duplicate prefetch connection to the IPTV server.
                     DefaultLoadControl catchupLoadControl = new DefaultLoadControl.Builder()
-                            .setBufferDurationsMs(60_000, 120_000, 4_000, 8_000)
+                            .setBufferDurationsMs(75_000, 150_000, 4_000, 8_000)
                             .build();
                     playerBuilder.setLoadControl(catchupLoadControl);
                 }
