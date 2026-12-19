@@ -167,6 +167,7 @@ public class PlayerActivity extends Activity {
     private boolean videoLoading;
     // Counts automatic catch-up source recoveries; reset only when a new item is initialized.
     private long catchupRecoveryAttempts = 0;
+    private long catchupRecoveryStartedAtMs = -1L;
     public static boolean controllerVisible;
     public static boolean controllerVisibleFully;
     public static Snackbar snackbar;
@@ -1667,6 +1668,12 @@ public class PlayerActivity extends Activity {
             // Clear the buffering overlay whenever Media3 becomes ready again.
             // This also restores the Play/Pause control after catch-up HLS recovery.
             if (state == Player.STATE_READY) {
+                if (catchupRecoveryStartedAtMs >= 0L) {
+                    HlsDiagnostics.log("RECOVERY_READY elapsedMs="
+                            + (android.os.SystemClock.elapsedRealtime() - catchupRecoveryStartedAtMs)
+                            + " positionMs=" + player.getCurrentPosition());
+                    catchupRecoveryStartedAtMs = -1L;
+                }
                 updateLoading(false);
             }
 
@@ -1816,6 +1823,7 @@ public class PlayerActivity extends Activity {
         }
 
         final long recoveryStartedAtMs = android.os.SystemClock.elapsedRealtime();
+        catchupRecoveryStartedAtMs = recoveryStartedAtMs;
         final long resumePositionMs = Math.max(0L, player.getCurrentPosition());
         final boolean shouldResume = player.getPlayWhenReady();
         final MediaItem retryItem = player.getCurrentMediaItem() != null
