@@ -673,6 +673,7 @@ final class CatchupHlsRecovery {
 
         @Override
         public long open(DataSpec dataSpec) throws IOException {
+            final long requestStartedAtMs = android.os.SystemClock.elapsedRealtime();
             playlistUri = dataSpec.uri;
             playlistBytes = null;
             playlistPosition = 0;
@@ -730,7 +731,8 @@ final class CatchupHlsRecovery {
                     HlsDiagnostics.log("PLAYLIST_RESPONSE requestUri=" + safeUri(playlistUri)
                             + " responseUri=" + safeUri(responseUri)
                             + " contentType=" + contentType(upstream.getResponseHeaders())
-                            + " bytes=" + bytes.length + " retries=" + retryIndex);
+                            + " bytes=" + bytes.length + " retries=" + retryIndex
+                            + " durationMs=" + (android.os.SystemClock.elapsedRealtime() - requestStartedAtMs));
                     return playlistBytes.length;
                 } catch (IOException error) {
                     boolean retryable = isTransient(error)
@@ -873,6 +875,8 @@ final class CatchupHlsRecovery {
         private long bytesRead;
         private long expectedLength = C.LENGTH_UNSET;
         private int transientRetryIndex;
+        private long segmentStartedAtMs;
+        private boolean completionLogged;
 
         SegmentRetryDataSource(DataSource upstream, RecoveryController controller, int dataType) {
             this.upstream = upstream;
@@ -888,6 +892,8 @@ final class CatchupHlsRecovery {
         @Override
         public long open(DataSpec dataSpec) throws IOException {
             segmentBaseSpec = dataSpec;
+            segmentStartedAtMs = android.os.SystemClock.elapsedRealtime();
+            completionLogged = false;
             bytesRead = 0L;
             expectedLength = C.LENGTH_UNSET;
             transientRetryIndex = 0;
@@ -911,6 +917,7 @@ final class CatchupHlsRecovery {
                             + " uri=" + safeUri(currentSpec.uri)
                             + " responseUri=" + safeUri(upstream.getUri())
                             + " length=" + length
+                            + " openDurationMs=" + (android.os.SystemClock.elapsedRealtime() - segmentStartedAtMs)
                             + " contentType=" + contentType(upstream.getResponseHeaders()));
                     return length;
                 } catch (IOException error) {
@@ -1018,6 +1025,14 @@ final class CatchupHlsRecovery {
                     if (count > 0) {
                         bytesRead += count;
                     } else if (count == C.RESULT_END_OF_INPUT) {
+                        if (!completionLogged) {
+                            completionLogged = true;
+                            HlsDiagnostics.log("SEGMENT_READ_COMPLETE dataType=" + dataType
+                                    + " uri=" + safeUri(segmentBaseSpec == null ? null : segmentBaseSpec.uri)
+                                    + " bytesRead=" + bytesRead
+                                    + " expectedLength=" + expectedLength
+                                    + " durationMs=" + (android.os.SystemClock.elapsedRealtime() - segmentStartedAtMs));
+                        }
                         if (expectedLength != C.LENGTH_UNSET && bytesRead < expectedLength) {
                             retryRead(new EOFException("HLS segment ended at " + bytesRead
                                     + " bytes; expected " + expectedLength));
@@ -1043,6 +1058,13 @@ final class CatchupHlsRecovery {
 
         @Override
         public void close() throws IOException {
+            if (!completionLogged && segmentBaseSpec != null) {
+                HlsDiagnostics.log("SEGMENT_CLOSED dataType=" + dataType
+                        + " uri=" + safeUri(segmentBaseSpec.uri)
+                        + " bytesRead=" + bytesRead
+                        + " durationMs=" + (android.os.SystemClock.elapsedRealtime() - segmentStartedAtMs)
+                        + " completed=false");
+            }
             segmentBaseSpec = null;
             bytesRead = 0L;
             expectedLength = C.LENGTH_UNSET;
