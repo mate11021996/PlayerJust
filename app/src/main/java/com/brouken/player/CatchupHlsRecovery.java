@@ -405,6 +405,14 @@ final class CatchupHlsRecovery {
             }
 
             String key = playlistSnapshotKey(uri);
+            PlaylistSnapshot previousSnapshot = playlistSnapshots.get(key);
+            int addedSegments = 0;
+            if (previousSnapshot != null) {
+                for (Map.Entry<Long, Uri> entry : segments.entrySet()) {
+                    Uri previousUri = previousSnapshot.segmentsBySequence.get(entry.getKey());
+                    if (previousUri == null || !previousUri.equals(entry.getValue())) addedSegments++;
+                }
+            }
             playlistVersion++;
             PlaylistSnapshot snapshot = new PlaylistSnapshot(playlistVersion, segments);
             playlistSnapshots.put(key, snapshot);
@@ -412,8 +420,13 @@ final class CatchupHlsRecovery {
             latestPlaylistSnapshotUri = uri;
             activePlaylistUri = uri;
             notifyAll();
+            long lastSequence = segments.isEmpty() ? mediaSequence : segments.keySet().stream()
+                    .mapToLong(Long::longValue).max().orElse(mediaSequence);
             HlsDiagnostics.log("PLAYLIST_PARSED uri=" + safeUri(uri) + " mediaSequence=" + mediaSequence
                     + " segments=" + segments.size() + " version=" + playlistVersion
+                    + " previousVersion=" + (previousSnapshot == null ? -1 : previousSnapshot.version)
+                    + " previousSegments=" + (previousSnapshot == null ? 0 : previousSnapshot.segmentsBySequence.size())
+                    + " addedSegments=" + addedSegments + " lastSequence=" + lastSequence
                     + " targetDuration=" + tagValue(body, "#EXT-X-TARGETDURATION:")
                     + " endList=" + body.contains("#EXT-X-ENDLIST"));
             startBackgroundPlaylistRefresh();
