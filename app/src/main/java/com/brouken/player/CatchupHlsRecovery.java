@@ -901,6 +901,7 @@ final class CatchupHlsRecovery {
             int expiredRetryIndex = 0;
             Uri playlistUri = controller.activePlaylistUri;
             Long segmentSequence = controller.findSequenceForSegment(currentSpec.uri);
+            int timeoutPlaylistRefreshAttempts = 0;
 
             while (true) {
                 try {
@@ -919,7 +920,33 @@ final class CatchupHlsRecovery {
                         // Replacing a segment after bytes have already been passed to the
                         // extractor would splice two different segments together.
                         if (bytesRead > 0L) {
-                            throw error;
+        
+
+                    // After same-URL transient retries fail, make one bounded
+                    // portal playlist refresh attempt and check for a replacement URL.
+                    if (isTransient(error) && bytesRead == 0L && segmentSequence != null
+                            && playlistUri != null && timeoutPlaylistRefreshAttempts < 1) {
+                        timeoutPlaylistRefreshAttempts++;
+                        closeQuietly(upstream);
+                        long previousVersion = controller.getPlaylistVersion(playlistUri);
+                        RecoveryController.SegmentReplacement replacement =
+                                controller.awaitUpdatedSegment(playlistUri, segmentSequence,
+                                        currentSpec.uri, previousVersion, 2500L);
+                        if (replacement != null) {
+                            currentSpec = currentSpec.buildUpon().setUri(replacement.uri).build();
+                            segmentBaseSpec = segmentBaseSpec.buildUpon()
+                                    .setUri(replacement.uri)
+                                    .build();
+                            segmentSequence = replacement.sequence;
+                            transientRetryIndex = 0;
+                            HlsDiagnostics.log("SEGMENT_TIMEOUT_REFRESH_RETRY sequence="
+                                    + segmentSequence + " uri=" + safeUri(replacement.uri));
+                            continue;
+                        }
+                        HlsDiagnostics.log("SEGMENT_TIMEOUT_REFRESH_NO_REPLACEMENT sequence="
+                                + segmentSequence);
+                    }
+                    throw error;
                         }
 
                         Uri failedUri = currentSpec.uri;
