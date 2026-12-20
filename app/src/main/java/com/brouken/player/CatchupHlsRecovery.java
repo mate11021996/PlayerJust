@@ -940,7 +940,9 @@ final class CatchupHlsRecovery {
             expectedLength = C.LENGTH_UNSET;
             transientRetryIndex = 0;
             HlsDiagnostics.log("SEGMENT_REQUEST dataType=" + dataType + " uri=" + safeUri(dataSpec.uri)
-                    + " position=" + dataSpec.position + " length=" + dataSpec.length);
+                    + " position=" + dataSpec.position + " length=" + dataSpec.length
+                    + " seekGeneration=" + requestSeekGeneration
+                    + " postSeekPriority=" + (seekState != null && seekState.isSeekOverrideActive()));
             return openWithRecovery(dataSpec);
         }
 
