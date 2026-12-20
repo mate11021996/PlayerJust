@@ -8,6 +8,8 @@ import androidx.media3.exoplayer.DefaultLoadControl;
 import androidx.media3.exoplayer.LoadControl;
 import androidx.media3.exoplayer.upstream.DefaultAllocator;
 
+import java.util.concurrent.atomic.AtomicLong;
+
 /**
  * Keeps the build-257 catch-up buffer policy, but allows playback to resume
  * sooner after an explicit seek once 2.5 seconds of media are buffered.
@@ -20,6 +22,7 @@ final class SeekAwareLoadControl extends DefaultLoadControl {
     private static final long SEEK_OVERRIDE_WINDOW_MS = 10_000L;
 
     private volatile long seekOverrideUntilRealtimeMs = C.TIME_UNSET;
+    private final AtomicLong seekGeneration = new AtomicLong();
 
     SeekAwareLoadControl() {
         super(
@@ -35,8 +38,17 @@ final class SeekAwareLoadControl extends DefaultLoadControl {
     }
 
     void onSeekRequested() {
+        seekGeneration.incrementAndGet();
         seekOverrideUntilRealtimeMs =
                 SystemClock.elapsedRealtime() + SEEK_OVERRIDE_WINDOW_MS;
+    }
+
+    long getSeekGeneration() {
+        return seekGeneration.get();
+    }
+
+    boolean isSeekOverrideActive() {
+        return seekOverrideUntilRealtimeMs > SystemClock.elapsedRealtime();
     }
 
     void onPlaybackStarted() {
