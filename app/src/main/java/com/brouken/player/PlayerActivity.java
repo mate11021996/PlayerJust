@@ -126,6 +126,41 @@ public class PlayerActivity extends Activity {
 
     public CustomPlayerView playerView;
     public static ExoPlayer player;
+    private SeekAwareLoadControl catchupSeekLoadControl;
+
+    // Coalesce rapid +/-10s key presses into one exact seek to the final target.
+    private static final long KEY_SEEK_DEBOUNCE_MS = 180;
+    private long pendingKeySeekPosition = C.TIME_UNSET;
+    private final Runnable applyPendingKeySeek = () -> {
+        final long target = pendingKeySeekPosition;
+        pendingKeySeekPosition = C.TIME_UNSET;
+        if (player != null && target != C.TIME_UNSET) {
+            long before = player.getCurrentPosition();
+            HlsDiagnostics.log("SEEK_APPLIED targetMs=" + target + " beforeMs=" + before
+                    + " deltaMs=" + (target - before) + " parameters=EXACT");
+            if (catchupSeekLoadControl != null) {
+                catchupSeekLoadControl.onSeekRequested();
+            }
+            player.setSeekParameters(SeekParameters.EXACT);
+            player.seekTo(target);
+        }
+    };
+    private final Runnable catchupDiagnosticsSampler = new Runnable() {
+        @Override public void run() {
+            if (player == null || playerView == null || !isLikelyCatchupUrl()
+                    || isFinishing() || isDestroyed()) return;
+            long position = player.getCurrentPosition();
+            long buffered = player.getBufferedPosition();
+            HlsDiagnostics.log("PLAYER_SAMPLE positionMs=" + position
+                    + " bufferedPositionMs=" + buffered
+                    + " bufferedAheadMs=" + Math.max(0L, buffered - position)
+                    + " durationMs=" + player.getDuration()
+                    + " isLoading=" + player.isLoading()
+                    + " playbackState=" + player.getPlaybackState()
+                    + " isPlaying=" + player.isPlaying());
+            playerView.postDelayed(this, 1500L);
+        }
+    };
     private YouTubeOverlay youTubeOverlay;
 
     private Object mPictureInPictureParamsBuilder;
@@ -136,6 +171,7 @@ public class PlayerActivity extends Activity {
     private boolean videoLoading;
     // Counts automatic catch-up source recoveries; reset only when a new item is initialized.
     private long catchupRecoveryAttempts = 0;
+    private long catchupRecoveryStartedAtMs = -1L;
     public static boolean controllerVisible;
     public static boolean controllerVisibleFully;
     public static Snackbar snackbar;
@@ -863,16 +899,18 @@ public class PlayerActivity extends Activity {
                     if (player == null)
                         break;
                     playerView.removeCallbacks(playerView.textClearRunnable);
-                    long pos = player.getCurrentPosition();
+                    long pos = pendingKeySeekPosition != C.TIME_UNSET
+                            ? pendingKeySeekPosition : player.getCurrentPosition();
                     if (playerView.keySeekStart == -1) {
                         playerView.keySeekStart = pos;
                     }
-                    // Each key-down/repeat advances exactly 10 seconds backward.
-                    long seekTo = pos - 10_000;
-                    if (seekTo < 0)
-                        seekTo = 0;
-                    player.setSeekParameters(SeekParameters.EXACT);
-                    player.seekTo(seekTo);
+                    // Accumulate rapid key presses and issue one exact seek after a short pause.
+                    long seekTo = Math.max(0, pos - 10_000);
+                    HlsDiagnostics.log("SEEK_QUEUED direction=BACK targetMs=" + seekTo
+                            + " currentMs=" + player.getCurrentPosition());
+                    pendingKeySeekPosition = seekTo;
+                    playerView.removeCallbacks(applyPendingKeySeek);
+                    playerView.postDelayed(applyPendingKeySeek, KEY_SEEK_DEBOUNCE_MS);
                     final String message = Utils.formatMilisSign(seekTo - playerView.keySeekStart) + "\n" + Utils.formatMilis(seekTo);
                     playerView.setCustomErrorMessage(message);
                     return true;
@@ -885,17 +923,21 @@ public class PlayerActivity extends Activity {
                     if (player == null)
                         break;
                     playerView.removeCallbacks(playerView.textClearRunnable);
-                    long pos = player.getCurrentPosition();
+                    long pos = pendingKeySeekPosition != C.TIME_UNSET
+                            ? pendingKeySeekPosition : player.getCurrentPosition();
                     if (playerView.keySeekStart == -1) {
                         playerView.keySeekStart = pos;
                     }
-                    // Each key-down/repeat advances exactly 10 seconds forward.
+                    // Accumulate rapid key presses and issue one exact seek after a short pause.
                     long seekTo = pos + 10_000;
                     long seekMax = player.getDuration();
                     if (seekMax != C.TIME_UNSET && seekTo > seekMax)
                         seekTo = seekMax;
-                    player.setSeekParameters(SeekParameters.EXACT);
-                    player.seekTo(seekTo);
+                    HlsDiagnostics.log("SEEK_QUEUED direction=FORWARD targetMs=" + seekTo
+                            + " currentMs=" + player.getCurrentPosition());
+                    pendingKeySeekPosition = seekTo;
+                    playerView.removeCallbacks(applyPendingKeySeek);
+                    playerView.postDelayed(applyPendingKeySeek, KEY_SEEK_DEBOUNCE_MS);
                     final String message = Utils.formatMilisSign(seekTo - playerView.keySeekStart) + "\n" + Utils.formatMilis(seekTo);
                     playerView.setCustomErrorMessage(message);
                     return true;
@@ -1191,6 +1233,7 @@ public class PlayerActivity extends Activity {
 
     public void initializePlayer() {
         catchupRecoveryAttempts = 0;
+        catchupSeekLoadControl = null;
         boolean isNetworkUri = Utils.isSupportedNetworkUri(mPrefs.mediaUri);
         haveMedia = mPrefs.mediaUri != null;
 
@@ -1270,10 +1313,8 @@ public class PlayerActivity extends Activity {
                     // Keep a one-minute forward reserve and allow it to grow to two
                     // minutes. Media3 still downloads through its normal HLS loader;
                     // there is no duplicate prefetch connection to the IPTV server.
-                    DefaultLoadControl catchupLoadControl = new DefaultLoadControl.Builder()
-                            .setBufferDurationsMs(60_000, 120_000, 4_000, 8_000)
-                            .build();
-                    playerBuilder.setLoadControl(catchupLoadControl);
+                    catchupSeekLoadControl = new SeekAwareLoadControl();
+                    playerBuilder.setLoadControl(catchupSeekLoadControl);
                 }
 
                 // Keep HLS segment recovery below Media3's source/player layer for all
@@ -1303,6 +1344,8 @@ public class PlayerActivity extends Activity {
 
         youTubeOverlay.player(player);
         playerView.setPlayer(player);
+        playerView.removeCallbacks(catchupDiagnosticsSampler);
+        if (isLikelyCatchupUrl()) playerView.postDelayed(catchupDiagnosticsSampler, 1500L);
 
         if (mediaSession != null) {
             mediaSession.release();
@@ -1576,6 +1619,9 @@ public class PlayerActivity extends Activity {
         @Override
         public void onIsPlayingChanged(boolean isPlaying) {
             playerView.setKeepScreenOn(isPlaying);
+            if (isPlaying && catchupSeekLoadControl != null) {
+                catchupSeekLoadControl.onPlaybackStarted();
+            }
 
             if (Utils.isPiPSupported(PlayerActivity.this)) {
                 if (isPlaying) {
@@ -1605,6 +1651,17 @@ public class PlayerActivity extends Activity {
         }
 
         @Override
+        public void onPositionDiscontinuity(Player.PositionInfo oldPosition,
+                Player.PositionInfo newPosition, int reason) {
+            if (reason == Player.DISCONTINUITY_REASON_SEEK && catchupSeekLoadControl != null) {
+                catchupSeekLoadControl.onSeekRequested();
+                HlsDiagnostics.log("SEEK_POSITION_DISCONTINUITY oldMs=" + oldPosition.positionMs
+                        + " newMs=" + newPosition.positionMs
+                        + " resumeBufferMs=" + SeekAwareLoadControl.SEEK_BUFFER_MS);
+            }
+        }
+
+        @Override
         public void onTimelineChanged(Timeline timeline, int reason) {
             HlsDiagnostics.log("TIMELINE_CHANGED reason=" + reason
                     + " windows=" + timeline.getWindowCount()
@@ -1628,6 +1685,12 @@ public class PlayerActivity extends Activity {
             // Clear the buffering overlay whenever Media3 becomes ready again.
             // This also restores the Play/Pause control after catch-up HLS recovery.
             if (state == Player.STATE_READY) {
+                if (catchupRecoveryStartedAtMs >= 0L) {
+                    HlsDiagnostics.log("RECOVERY_READY elapsedMs="
+                            + (android.os.SystemClock.elapsedRealtime() - catchupRecoveryStartedAtMs)
+                            + " positionMs=" + player.getCurrentPosition());
+                    catchupRecoveryStartedAtMs = -1L;
+                }
                 updateLoading(false);
             }
 
@@ -1776,6 +1839,8 @@ public class PlayerActivity extends Activity {
             return false;
         }
 
+        final long recoveryStartedAtMs = android.os.SystemClock.elapsedRealtime();
+        catchupRecoveryStartedAtMs = recoveryStartedAtMs;
         final long resumePositionMs = Math.max(0L, player.getCurrentPosition());
         final boolean shouldResume = player.getPlayWhenReady();
         final MediaItem retryItem = player.getCurrentMediaItem() != null
@@ -1786,6 +1851,9 @@ public class PlayerActivity extends Activity {
         // Fast recovery: 250 ms, 500 ms, 1 s, 2 s, then at most 3 s.
         // The cap still avoids continuously hammering an IPTV server.
         final long delayMs = Math.min(250L << Math.min(catchupRecoveryAttempts - 1, 4), 3000L);
+        HlsDiagnostics.log("RECOVERY_SCHEDULED attempt=" + catchupRecoveryAttempts
+                + " delayMs=" + delayMs + " resumePositionMs=" + resumePositionMs
+                + " shouldResume=" + shouldResume);
         updateLoading(true);
 
         playerView.postDelayed(() -> {
@@ -1793,6 +1861,9 @@ public class PlayerActivity extends Activity {
                 return;
             }
             try {
+                HlsDiagnostics.log("RECOVERY_RESTART attempt=" + catchupRecoveryAttempts
+                        + " elapsedMs=" + (android.os.SystemClock.elapsedRealtime() - recoveryStartedAtMs)
+                        + " resumePositionMs=" + resumePositionMs);
                 player.setMediaItem(retryItem, resumePositionMs);
                 player.prepare();
                 player.setPlayWhenReady(shouldResume);
