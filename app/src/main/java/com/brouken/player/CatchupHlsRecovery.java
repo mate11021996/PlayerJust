@@ -37,9 +37,11 @@ import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.concurrent.ExecutorService;
-import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
+import java.util.concurrent.LinkedBlockingQueue;
+import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.ThreadPoolExecutor;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
 import java.lang.ref.WeakReference;
 import java.lang.reflect.InvocationTargetException;
@@ -243,8 +245,9 @@ final class CatchupHlsRecovery {
         if (source == null) return;
         try {
             source.close();
-        } catch (IOException ignored) {
-            // A failed request may not have acquired a connection.
+        } catch (IOException | RuntimeException ignored) {
+            // A failed request may not have acquired a connection. Some cache
+            // implementations can also reject a close after cancellation.
         }
     }
 
@@ -289,11 +292,15 @@ final class CatchupHlsRecovery {
         private volatile Uri latestPlaylistSnapshotUri;
         private final Map<String, PlaylistSnapshot> playlistSnapshots = new HashMap<>();
         private final AtomicLong seekPrefetchGeneration = new AtomicLong();
-        private final ExecutorService seekPrefetchExecutor = Executors.newSingleThreadExecutor(runnable -> {
-            Thread thread = new Thread(runnable, "PlayerJust-HLS-seek-prefetch");
-            thread.setDaemon(true);
-            return thread;
-        });
+        // Keep at most one running and one newest queued prefetch. A cancelled
+        // Future is explicitly removed from this queue so rapid key-repeat events
+        // cannot accumulate stale work.
+        private final ThreadPoolExecutor seekPrefetchExecutor = new ThreadPoolExecutor(
+                1, 1, 0L, TimeUnit.MILLISECONDS, new LinkedBlockingQueue<Runnable>(), runnable -> {
+                    Thread thread = new Thread(runnable, "PlayerJust-HLS-seek-prefetch");
+                    thread.setDaemon(true);
+                    return thread;
+                });
         private volatile DataSource.Factory seekCacheDataSourceFactory;
         private volatile SeekAwareLoadControl seekState;
         private volatile DataSource activeSeekPrefetchSource;
@@ -548,11 +555,17 @@ final class CatchupHlsRecovery {
             long taskGeneration = seekPrefetchGeneration.incrementAndGet();
             Future<?> previousTask = activeSeekPrefetchTask;
             activeSeekPrefetchTask = null;
-            if (previousTask != null) previousTask.cancel(true);
-
-            DataSource previousSource = activeSeekPrefetchSource;
-            activeSeekPrefetchSource = null;
-            closeQuietly(previousSource);
+            if (previousTask != null) {
+                previousTask.cancel(true);
+                // submit() returns a FutureTask, so remove cancelled queued work
+                // immediately instead of making the worker drain obsolete seeks.
+                if (previousTask instanceof Runnable) {
+                    seekPrefetchExecutor.remove((Runnable) previousTask);
+                }
+            }
+            // Do not close activeSeekPrefetchSource here. DataSource.open/read/close
+            // must remain on the prefetch worker; closing it from the player's
+            // seek thread races the network/cache implementation and can crash.
 
             DataSource.Factory cacheFactory = seekCacheDataSourceFactory;
             if (cacheFactory == null || targetPositionMs == C.TIME_UNSET || targetPositionMs < 0L) {
@@ -602,7 +615,9 @@ final class CatchupHlsRecovery {
                     + " segmentStartMs=" + selectedSegment.startMs
                     + " segmentEndMs=" + selectedSegment.endMs);
 
-            Future<?> task = seekPrefetchExecutor.submit(() -> {
+            Future<?> task;
+            try {
+                task = seekPrefetchExecutor.submit(() -> {
                 DataSource source = new SegmentRetryDataSource(
                         cacheFactory.createDataSource(), this, C.DATA_TYPE_MEDIA,
                         seekState, requestSeekGeneration);
@@ -664,11 +679,23 @@ final class CatchupHlsRecovery {
                         HlsDiagnostics.log("SEEK_PREFETCH_CANCELLED generation="
                                 + requestSeekGeneration + " sequence=" + selectedSequence);
                     }
+                } catch (RuntimeException error) {
+                    // A provider/cache implementation may throw unchecked errors.
+                    // Keep them inside this worker rather than crashing the app process.
+                    HlsDiagnostics.log("SEEK_PREFETCH_RUNTIME_ERROR generation="
+                            + requestSeekGeneration + " sequence=" + selectedSequence
+                            + " error=" + error.getClass().getSimpleName());
+                    Log.e(TAG, "Catch-up seek prefetch failed", error);
                 } finally {
                     closeQuietly(source);
                     if (activeSeekPrefetchSource == source) activeSeekPrefetchSource = null;
                 }
-            });
+                });
+            } catch (RejectedExecutionException rejected) {
+                HlsDiagnostics.log("SEEK_PREFETCH_REJECTED generation="
+                        + requestSeekGeneration + " reason=executor_stopped");
+                return;
+            }
             activeSeekPrefetchTask = task;
         }
 
@@ -676,10 +703,14 @@ final class CatchupHlsRecovery {
             seekPrefetchGeneration.incrementAndGet();
             Future<?> task = activeSeekPrefetchTask;
             activeSeekPrefetchTask = null;
-            if (task != null) task.cancel(true);
-            DataSource source = activeSeekPrefetchSource;
-            activeSeekPrefetchSource = null;
-            closeQuietly(source);
+            if (task != null) {
+                task.cancel(true);
+                if (task instanceof Runnable) {
+                    seekPrefetchExecutor.remove((Runnable) task);
+                }
+            }
+            // The worker closes its own DataSource in finally; never close it
+            // concurrently from the player-release thread.
             seekPrefetchExecutor.shutdownNow();
         }
 
