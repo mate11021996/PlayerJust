@@ -31,6 +31,11 @@ import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
 import java.lang.ref.WeakReference;
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Proxy;
@@ -52,7 +57,7 @@ final class CatchupHlsRecovery {
             boolean enable404Recovery,
             boolean enableBackgroundPlaylistRefresh,
             SeekAwareLoadControl seekState) {
-        RecoveryController controller = new RecoveryController(enableBackgroundPlaylistRefresh);
+        RecoveryController controller = new RecoveryController(enableBackgroundPlaylistRefresh, seekState);
         controller.setPlaylistDataSourceFactory(growingDataSourceFactory);
 
         HlsDataSourceFactory hlsDataSourceFactory = dataType -> {
@@ -223,7 +228,14 @@ final class CatchupHlsRecovery {
         private static final long BACKGROUND_REFRESH_INTERVAL_MS = 3500L;
         private static final long BACKGROUND_REFRESH_INITIAL_DELAY_MS = 1500L;
 
+        private static final long SEEK_PLAYLIST_WARMUP_COOLDOWN_MS = 900L;
+
         private final boolean enableBackgroundPlaylistRefresh;
+        private final SeekAwareLoadControl seekState;
+        private final ExecutorService seekWarmupExecutor;
+        private final AtomicReference<SeekWarmupRequest> pendingSeekWarmup = new AtomicReference<>();
+        private final AtomicBoolean seekWarmupWorkerScheduled = new AtomicBoolean(false);
+        private volatile long lastSeekPlaylistWarmupRealtimeMs = C.TIME_UNSET;
         private volatile BackgroundPlaylistRefreshRunnable backgroundRefreshRunnable;
         private volatile HlsPlaylistTracker tracker;
         private volatile Handler trackerHandler;
@@ -258,8 +270,29 @@ final class CatchupHlsRecovery {
 
         private long playlistVersion;
 
-        RecoveryController(boolean enableBackgroundPlaylistRefresh) {
+        RecoveryController(boolean enableBackgroundPlaylistRefresh, SeekAwareLoadControl seekState) {
             this.enableBackgroundPlaylistRefresh = enableBackgroundPlaylistRefresh;
+            this.seekState = seekState;
+            if (enableBackgroundPlaylistRefresh && seekState != null) {
+                seekWarmupExecutor = Executors.newSingleThreadExecutor(runnable -> {
+                    Thread thread = new Thread(runnable, "CatchupHlsSeekWarmup");
+                    thread.setDaemon(true);
+                    return thread;
+                });
+                seekState.setSeekListener(this::warmPlaylistForSeek);
+            } else {
+                seekWarmupExecutor = null;
+            }
+        }
+
+        private static final class SeekWarmupRequest {
+            final long generation;
+            final long targetPositionMs;
+
+            SeekWarmupRequest(long generation, long targetPositionMs) {
+                this.generation = generation;
+                this.targetPositionMs = targetPositionMs;
+            }
         }
 
         private void startBackgroundPlaylistRefresh() {
@@ -285,6 +318,13 @@ final class CatchupHlsRecovery {
                 handler.removeCallbacks(runnable);
                 HlsDiagnostics.log("BACKGROUND_REFRESH_STOPPED");
             }
+            if (seekState != null) {
+                seekState.setSeekListener(null);
+            }
+            pendingSeekWarmup.set(null);
+            if (seekWarmupExecutor != null) {
+                seekWarmupExecutor.shutdownNow();
+            }
         }
 
         private void refreshPlaylistInBackground() {
@@ -299,6 +339,68 @@ final class CatchupHlsRecovery {
             } catch (RuntimeException error) {
                 Log.w(TAG, "Background catch-up playlist refresh failed for "
                         + safeUri(requestUri), error);
+            }
+        }
+
+        /**
+         * Refreshes the catch-up media playlist just after a seek is requested.
+         * This warms the latest sequence-to-URL map without downloading media data
+         * twice; Media3 remains the only component that fetches the target segment.
+         */
+        private void warmPlaylistForSeek(long generation, long targetPositionMs) {
+            if (seekWarmupExecutor == null || activePlaylistUri == null) return;
+            pendingSeekWarmup.set(new SeekWarmupRequest(generation, targetPositionMs));
+            scheduleSeekWarmupWorker();
+        }
+
+        private void scheduleSeekWarmupWorker() {
+            if (seekWarmupExecutor == null || !seekWarmupWorkerScheduled.compareAndSet(false, true)) {
+                return;
+            }
+            try {
+                seekWarmupExecutor.execute(() -> {
+                    try {
+                        SeekWarmupRequest request;
+                        while ((request = pendingSeekWarmup.getAndSet(null)) != null) {
+                            if (seekState == null || request.generation != seekState.getSeekGeneration()) {
+                                HlsDiagnostics.log("SEEK_PLAYLIST_WARMUP_SKIPPED generation="
+                                        + request.generation + " reason=superseded");
+                                continue;
+                            }
+
+                            long now = android.os.SystemClock.elapsedRealtime();
+                            long previousWarmup = lastSeekPlaylistWarmupRealtimeMs;
+                            if (previousWarmup != C.TIME_UNSET
+                                    && now - previousWarmup < SEEK_PLAYLIST_WARMUP_COOLDOWN_MS) {
+                                HlsDiagnostics.log("SEEK_PLAYLIST_WARMUP_SKIPPED generation="
+                                        + request.generation + " reason=rate_limited");
+                                continue;
+                            }
+
+                            Uri playlistUri = activePlaylistUri;
+                            if (playlistUri == null) continue;
+                            lastSeekPlaylistWarmupRealtimeMs = now;
+                            long previousVersion = getPlaylistVersion(playlistUri);
+                            HlsDiagnostics.log("SEEK_PLAYLIST_WARMUP_START generation="
+                                    + request.generation + " targetPositionMs=" + request.targetPositionMs
+                                    + " playlistVersion=" + previousVersion);
+                            fetchPlaylistDirectly(playlistUri);
+                            long currentVersion = getPlaylistVersion(playlistUri);
+                            HlsDiagnostics.log("SEEK_PLAYLIST_WARMUP_END generation="
+                                    + request.generation + " targetPositionMs=" + request.targetPositionMs
+                                    + " previousVersion=" + previousVersion
+                                    + " currentVersion=" + currentVersion
+                                    + " updated=" + (currentVersion > previousVersion));
+                        }
+                    } finally {
+                        seekWarmupWorkerScheduled.set(false);
+                        if (pendingSeekWarmup.get() != null) {
+                            scheduleSeekWarmupWorker();
+                        }
+                    }
+                });
+            } catch (RejectedExecutionException ignored) {
+                seekWarmupWorkerScheduled.set(false);
             }
         }
 
@@ -521,6 +623,19 @@ final class CatchupHlsRecovery {
                         && latestPlaylistSnapshot.version > previousVersion) {
                     snapshot = latestPlaylistSnapshot;
                 }
+                // A seek-triggered playlist warm-up may already have discovered a
+                // replacement URL before Media3's request reaches this 404 handler.
+                // Reuse it immediately instead of waiting for another refresh interval.
+                if (snapshot != null) {
+                    Uri warmedUri = snapshot.segmentsBySequence.get(sequence);
+                    if (warmedUri != null && !warmedUri.equals(failedUri)) {
+                        HlsDiagnostics.log("SEEK_WARMED_SEGMENT_REUSED generation="
+                                + requestSeekGeneration + " sequence=" + sequence
+                                + " playlistVersion=" + snapshot.version);
+                        return new SegmentReplacement(sequence, warmedUri);
+                    }
+                }
+
                 if (snapshot != null && snapshot.version > previousVersion) {
                     Uri updatedUri = snapshot.segmentsBySequence.get(sequence);
                     if (updatedUri != null && !updatedUri.equals(failedUri)) {
