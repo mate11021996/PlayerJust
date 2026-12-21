@@ -18,6 +18,10 @@ import java.util.concurrent.atomic.AtomicLong;
  * thresholds and is never installed for VOD or non-catch-up sources.
  */
 final class SeekAwareLoadControl extends DefaultLoadControl {
+    interface SeekListener {
+        void onSeekRequested(long generation, long targetPositionMs);
+    }
+
     static final long SEEK_BUFFER_MS = 2_500L;
     private static final long SEEK_OVERRIDE_WINDOW_MS = 10_000L;
 
@@ -26,6 +30,7 @@ final class SeekAwareLoadControl extends DefaultLoadControl {
     private volatile long latestSeekTargetPositionMs = C.TIME_UNSET;
     private volatile long latestSeekStartedAtRealtimeMs = C.TIME_UNSET;
     private volatile long readyLoggedGeneration = -1L;
+    private volatile SeekListener seekListener;
 
     SeekAwareLoadControl() {
         super(
@@ -40,6 +45,10 @@ final class SeekAwareLoadControl extends DefaultLoadControl {
                 false);
     }
 
+    void setSeekListener(SeekListener listener) {
+        seekListener = listener;
+    }
+
     void onSeekRequested(long targetPositionMs) {
         long generation = seekGeneration.incrementAndGet();
         latestSeekTargetPositionMs = targetPositionMs;
@@ -49,6 +58,15 @@ final class SeekAwareLoadControl extends DefaultLoadControl {
         HlsDiagnostics.log("SEEK_WINDOW_STARTED generation=" + generation
                 + " targetPositionMs=" + targetPositionMs
                 + " overrideMs=" + SEEK_OVERRIDE_WINDOW_MS);
+        SeekListener listener = seekListener;
+        if (listener != null) {
+            try {
+                listener.onSeekRequested(generation, targetPositionMs);
+            } catch (RuntimeException error) {
+                HlsDiagnostics.log("SEEK_PLAYLIST_WARMUP_SCHEDULE_ERROR generation="
+                        + generation + " type=" + error.getClass().getSimpleName());
+            }
+        }
     }
 
     void onSeekRequested() {
