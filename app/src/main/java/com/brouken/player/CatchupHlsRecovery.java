@@ -1,6 +1,8 @@
 package com.brouken.player;
 
+import android.content.Context;
 import android.net.Uri;
+import java.io.File;
 import android.os.Handler;
 import android.os.Looper;
 import android.util.Log;
@@ -11,6 +13,10 @@ import androidx.media3.datasource.DataSource;
 import androidx.media3.datasource.DataSpec;
 import androidx.media3.datasource.HttpDataSource;
 import androidx.media3.datasource.TransferListener;
+import androidx.media3.datasource.cache.CacheDataSource;
+import androidx.media3.datasource.cache.LeastRecentlyUsedCacheEvictor;
+import androidx.media3.datasource.cache.SimpleCache;
+import androidx.media3.database.StandaloneDatabaseProvider;
 import androidx.media3.exoplayer.hls.HlsDataSourceFactory;
 import androidx.media3.exoplayer.hls.HlsMediaSource;
 import androidx.media3.exoplayer.hls.playlist.DefaultHlsPlaylistTracker;
@@ -45,9 +51,23 @@ final class CatchupHlsRecovery {
     // Keep the retry window shorter than the old 4.2-second sequence.
     // The live playlist is refreshed independently by Media3's tracker.
     private static final long[] RETRY_DELAYS_MS = {150, 300, 600, 1000};
+    private static final long SEEK_SEGMENT_CACHE_BYTES = 64L * 1024L * 1024L;
+    private static SimpleCache sharedSeekSegmentCache;
     private CatchupHlsRecovery() {}
 
+    private static synchronized SimpleCache getSeekSegmentCache(Context context) {
+        if (sharedSeekSegmentCache == null) {
+            File cacheDirectory = new File(context.getCacheDir(), "playerjust_hls_seek_segments");
+            sharedSeekSegmentCache = new SimpleCache(cacheDirectory,
+                    new LeastRecentlyUsedCacheEvictor(SEEK_SEGMENT_CACHE_BYTES),
+                    new StandaloneDatabaseProvider(context.getApplicationContext()));
+            HlsDiagnostics.log("SEEK_SEGMENT_CACHE_CREATED maxBytes=" + SEEK_SEGMENT_CACHE_BYTES);
+        }
+        return sharedSeekSegmentCache;
+    }
+
     static HlsMediaSource.Factory createFactory(
+            Context context,
             GrowingHlsDataSource.Factory growingDataSourceFactory,
             boolean enable404Recovery,
             boolean enableBackgroundPlaylistRefresh,
@@ -55,12 +75,25 @@ final class CatchupHlsRecovery {
         RecoveryController controller = new RecoveryController(enableBackgroundPlaylistRefresh);
         controller.setPlaylistDataSourceFactory(growingDataSourceFactory);
 
+        CacheDataSource.Factory seekCacheFactory = enableBackgroundPlaylistRefresh
+                ? new CacheDataSource.Factory()
+                        .setCache(getSeekSegmentCache(context))
+                        .setUpstreamDataSourceFactory(growingDataSourceFactory)
+                        .setFlags(CacheDataSource.FLAG_IGNORE_CACHE_ON_ERROR)
+                : null;
+
         HlsDataSourceFactory hlsDataSourceFactory = dataType -> {
-            DataSource source = growingDataSourceFactory.createDataSource();
+            DataSource source = dataType == C.DATA_TYPE_MANIFEST || seekCacheFactory == null
+                    ? growingDataSourceFactory.createDataSource()
+                    : seekCacheFactory.createDataSource();
             HlsDiagnostics.log("HLS_DATA_SOURCE_CREATE dataType=" + dataType);
             if (dataType == C.DATA_TYPE_MANIFEST) {
                 return new PlaylistTrackingDataSource(source, controller, enableBackgroundPlaylistRefresh);
             }
+            // Catch-up media requests use a bounded shared cache. Media3 still owns
+            // segment selection and the single network request; a selected target
+            // segment is cached as it arrives and can be reused by an immediate
+            // repeat seek without downloading the same bytes again.
             // HLS uses separate data types for media, initialization data and keys.
             // A catch-up transport error can occur on any non-manifest request.
             if (enable404Recovery) {
