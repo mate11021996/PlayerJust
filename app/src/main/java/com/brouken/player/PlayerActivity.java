@@ -131,6 +131,34 @@ public class PlayerActivity extends Activity {
     // Accumulate rapid +/-10-second key presses into one exact seek.
     private static final long KEY_SEEK_DEBOUNCE_MS = 180L;
     private long pendingKeySeekPosition = C.TIME_UNSET;
+
+    // Hold the final available catch-up frame instead of allowing Media3 to enter
+    // STATE_BUFFERING while the provider is still publishing the next HLS segment.
+    private static final long CATCHUP_EDGE_CHECK_INTERVAL_MS = 50L;
+    private static final long CATCHUP_EDGE_PAUSE_THRESHOLD_MS = 150L;
+    private static final long CATCHUP_EDGE_BUFFERING_FALLBACK_MS = 1500L;
+    private static final long CATCHUP_EDGE_RESUME_CONFIRMATION_MS = 150L;
+    private boolean catchupEdgePaused;
+    private long catchupEdgeEndPositionMs = C.TIME_UNSET;
+    private final Runnable catchupEdgeMonitor = new Runnable() {
+        @Override
+        public void run() {
+            if (player == null || catchupSeekLoadControl == null || playerView == null
+                    || isFinishing() || isDestroyed()) {
+                return;
+            }
+            if (catchupEdgePaused) {
+                maybeResumeCatchupAtNewSegment();
+            } else if (player.getPlayWhenReady()) {
+                maybePauseAtCatchupEdge(false);
+            }
+            if (player != null && catchupSeekLoadControl != null && playerView != null
+                    && !isFinishing() && !isDestroyed()) {
+                playerView.postDelayed(this, CATCHUP_EDGE_CHECK_INTERVAL_MS);
+            }
+        }
+    };
+
     private final Runnable applyPendingKeySeek = () -> {
         final long target = pendingKeySeekPosition;
         pendingKeySeekPosition = C.TIME_UNSET;
@@ -1219,8 +1247,11 @@ public class PlayerActivity extends Activity {
     public void initializePlayer() {
         if (playerView != null) {
             playerView.removeCallbacks(applyPendingKeySeek);
+            playerView.removeCallbacks(catchupEdgeMonitor);
         }
         pendingKeySeekPosition = C.TIME_UNSET;
+        catchupEdgePaused = false;
+        catchupEdgeEndPositionMs = C.TIME_UNSET;
         catchupSeekLoadControl = null;
         catchupRecoveryAttempts = 0;
         boolean isNetworkUri = Utils.isSupportedNetworkUri(mPrefs.mediaUri);
@@ -1452,6 +1483,13 @@ public class PlayerActivity extends Activity {
         player.addListener(playerListener);
         player.prepare();
 
+        if (catchupSeekLoadControl != null && playerView != null) {
+            playerView.removeCallbacks(catchupEdgeMonitor);
+            playerView.postDelayed(catchupEdgeMonitor, CATCHUP_EDGE_CHECK_INTERVAL_MS);
+            HlsDiagnostics.log("CATCHUP_EDGE_MONITOR_STARTED intervalMs="
+                    + CATCHUP_EDGE_CHECK_INTERVAL_MS);
+        }
+
         if (restorePlayState) {
             restorePlayState = false;
             playerView.showController();
@@ -1487,6 +1525,11 @@ public class PlayerActivity extends Activity {
         if (save) {
             savePlayer();
         }
+        if (playerView != null) {
+            playerView.removeCallbacks(catchupEdgeMonitor);
+        }
+        catchupEdgePaused = false;
+        catchupEdgeEndPositionMs = C.TIME_UNSET;
 
         if (player != null) {
             notifyAudioSessionUpdate(false);
@@ -1590,6 +1633,61 @@ public class PlayerActivity extends Activity {
                 || url.contains("real_id=");
     }
 
+    private void maybePauseAtCatchupEdge(boolean bufferingFallback) {
+        if (player == null || catchupSeekLoadControl == null || catchupEdgePaused
+                || !player.getPlayWhenReady()) {
+            return;
+        }
+
+        long durationMs = player.getDuration();
+        long positionMs = player.getCurrentPosition();
+        if (durationMs == C.TIME_UNSET || durationMs <= 0L) return;
+
+        long remainingMs = durationMs - positionMs;
+        long thresholdMs = bufferingFallback
+                ? CATCHUP_EDGE_BUFFERING_FALLBACK_MS
+                : CATCHUP_EDGE_PAUSE_THRESHOLD_MS;
+        if (remainingMs < 0L || remainingMs > thresholdMs) return;
+
+        catchupEdgePaused = true;
+        catchupEdgeEndPositionMs = durationMs;
+        HlsDiagnostics.log("CATCHUP_EDGE_HELD positionMs=" + positionMs
+                + " edgeMs=" + durationMs
+                + " bufferedPositionMs=" + player.getBufferedPosition()
+                + " remainingMs=" + remainingMs
+                + " trigger=" + (bufferingFallback ? "BUFFERING_FALLBACK" : "POSITION_MONITOR"));
+
+        // Pause before the last available sample is exhausted. This keeps the
+        // rendered frame visible and prevents the normal buffering spinner.
+        player.pause();
+        updateLoading(false);
+        if (playerView != null) playerView.setKeepScreenOn(true);
+    }
+
+    private void maybeResumeCatchupAtNewSegment() {
+        if (!catchupEdgePaused || player == null || catchupEdgeEndPositionMs == C.TIME_UNSET) {
+            return;
+        }
+
+        long durationMs = player.getDuration();
+        long bufferedPositionMs = player.getBufferedPosition();
+        long requiredPositionMs = catchupEdgeEndPositionMs
+                + CATCHUP_EDGE_RESUME_CONFIRMATION_MS;
+        if (durationMs == C.TIME_UNSET || durationMs < requiredPositionMs
+                || bufferedPositionMs == C.TIME_UNSET || bufferedPositionMs < requiredPositionMs) {
+            return;
+        }
+
+        long previousEdgeMs = catchupEdgeEndPositionMs;
+        catchupEdgePaused = false;
+        catchupEdgeEndPositionMs = C.TIME_UNSET;
+        HlsDiagnostics.log("CATCHUP_EDGE_RESUMED previousEdgeMs=" + previousEdgeMs
+                + " durationMs=" + durationMs
+                + " bufferedPositionMs=" + bufferedPositionMs);
+        updateLoading(false);
+        player.play();
+    }
+
     private class PlayerListener implements Player.Listener {
         @Override
         public void onAudioSessionIdChanged(int audioSessionId) {
@@ -1606,7 +1704,7 @@ public class PlayerActivity extends Activity {
 
         @Override
         public void onIsPlayingChanged(boolean isPlaying) {
-            playerView.setKeepScreenOn(isPlaying);
+            playerView.setKeepScreenOn(isPlaying || catchupEdgePaused);
             if (isPlaying && catchupSeekLoadControl != null) {
                 catchupSeekLoadControl.onPlaybackStarted(
                         player != null ? player.getCurrentPosition() : C.TIME_UNSET);
@@ -1645,12 +1743,19 @@ public class PlayerActivity extends Activity {
                     + " windows=" + timeline.getWindowCount()
                     + " positionMs=" + (player != null ? player.getCurrentPosition() : -1)
                     + " durationMs=" + (player != null ? player.getDuration() : -1));
+            if (catchupEdgePaused) {
+                maybeResumeCatchupAtNewSegment();
+            }
         }
 
         @Override
         public void onIsLoadingChanged(boolean isLoading) {
             HlsDiagnostics.log("PLAYER_LOADING isLoading=" + isLoading
-                    + " positionMs=" + (player != null ? player.getCurrentPosition() : -1));
+                    + " positionMs=" + (player != null ? player.getCurrentPosition() : -1)
+                    + " catchupEdgePaused=" + catchupEdgePaused);
+            if (catchupEdgePaused) {
+                updateLoading(false);
+            }
         }
 
         @SuppressLint("SourceLockedOrientationActivity")
@@ -1659,7 +1764,18 @@ public class PlayerActivity extends Activity {
             HlsDiagnostics.log("PLAYER_STATE state=" + state
                     + " positionMs=" + (player != null ? player.getCurrentPosition() : -1)
                     + " durationMs=" + (player != null ? player.getDuration() : -1)
-                    + " isLoading=" + (player != null && player.isLoading()));
+                    + " isLoading=" + (player != null && player.isLoading())
+                    + " catchupEdgePaused=" + catchupEdgePaused);
+
+            if (state == Player.STATE_BUFFERING && catchupSeekLoadControl != null
+                    && !catchupEdgePaused) {
+                // Fallback for devices where the main-thread position monitor is delayed.
+                maybePauseAtCatchupEdge(true);
+            }
+            if (catchupEdgePaused) {
+                updateLoading(false);
+            }
+
             // Clear the buffering overlay whenever Media3 becomes ready again.
             // This also restores the Play/Pause control after catch-up HLS recovery.
             if (state == Player.STATE_READY) {
@@ -1773,6 +1889,35 @@ public class PlayerActivity extends Activity {
                 if (apiAccess) {
                     finish();
                 }
+            }
+        }
+
+        @Override
+        public void onPlayWhenReadyChanged(boolean playWhenReady, int reason) {
+            if (playWhenReady && catchupEdgePaused && player != null) {
+                // A manual Play at the held edge must not expose a buffering spinner.
+                maybeResumeCatchupAtNewSegment();
+                if (catchupEdgePaused && player != null && player.getPlayWhenReady()) {
+                    HlsDiagnostics.log("CATCHUP_EDGE_PLAY_DEFERRED bufferedPositionMs="
+                            + player.getBufferedPosition() + " edgeMs=" + catchupEdgeEndPositionMs);
+                    player.pause();
+                    updateLoading(false);
+                }
+            }
+        }
+
+        @Override
+        public void onPositionDiscontinuity(
+                Player.PositionInfo oldPosition,
+                Player.PositionInfo newPosition,
+                int reason) {
+            if (catchupEdgePaused && reason == Player.DISCONTINUITY_REASON_SEEK
+                    && newPosition.positionMs + 500L < catchupEdgeEndPositionMs) {
+                HlsDiagnostics.log("CATCHUP_EDGE_HOLD_CLEARED_BY_SEEK positionMs="
+                        + newPosition.positionMs + " previousEdgeMs=" + catchupEdgeEndPositionMs);
+                catchupEdgePaused = false;
+                catchupEdgeEndPositionMs = C.TIME_UNSET;
+                if (playerView != null) playerView.setKeepScreenOn(player != null && player.isPlaying());
             }
         }
 
