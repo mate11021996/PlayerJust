@@ -452,6 +452,7 @@ final class CatchupHlsRecovery {
         private volatile DataSource activeSeekPrefetchSource;
         private volatile Future<?> activeSeekPrefetchTask;
         private volatile long activeSeekPrefetchSequence = -1L;
+        private volatile Uri activeSeekPrefetchUri;
         private volatile boolean activeSeekPrefetchComplete;
 
         private static final class SegmentTiming {
@@ -703,8 +704,9 @@ final class CatchupHlsRecovery {
             return sequence != null && activeSeekPrefetchSequence == sequence;
         }
 
-        private void cancelActiveSeekPrefetch(long nextSequence) {
+        private void cancelActiveSeekPrefetch(long nextSequence, Uri nextUri) {
             activeSeekPrefetchSequence = nextSequence;
+            activeSeekPrefetchUri = nextUri;
             activeSeekPrefetchComplete = false;
             seekPrefetchGeneration.incrementAndGet();
 
@@ -722,7 +724,7 @@ final class CatchupHlsRecovery {
         synchronized void onSeekRequested(long targetPositionMs, long requestSeekGeneration) {
             DataSource.Factory cacheFactory = seekCacheDataSourceFactory;
             if (cacheFactory == null || targetPositionMs == C.TIME_UNSET || targetPositionMs < 0L) {
-                cancelActiveSeekPrefetch(-1L);
+                cancelActiveSeekPrefetch(-1L, null);
                 HlsDiagnostics.log("SEEK_PREFETCH_SKIPPED generation=" + requestSeekGeneration
                         + " reason=unavailable_or_invalid_target");
                 return;
@@ -732,13 +734,13 @@ final class CatchupHlsRecovery {
             Long targetSequence;
             PlaylistSnapshot snapshot = latestPlaylistSnapshot;
             if (snapshot == null || !snapshot.hasCompleteTimelineIndex) {
-                cancelActiveSeekPrefetch(-1L);
+                cancelActiveSeekPrefetch(-1L, null);
                 HlsDiagnostics.log("SEEK_PREFETCH_SKIPPED generation=" + requestSeekGeneration
                         + " reason=playlist_timing_index_unavailable");
                 return;
             }
             if (targetPositionMs >= snapshot.timelineDurationMs) {
-                cancelActiveSeekPrefetch(-1L);
+                cancelActiveSeekPrefetch(-1L, null);
                 HlsDiagnostics.log("SEEK_PREFETCH_SKIPPED generation=" + requestSeekGeneration
                         + " reason=target_outside_playlist targetMs=" + targetPositionMs
                         + " playlistDurationMs=" + snapshot.timelineDurationMs);
@@ -757,7 +759,7 @@ final class CatchupHlsRecovery {
             }
 
             if (targetSegment == null || targetSequence == null) {
-                cancelActiveSeekPrefetch(-1L);
+                cancelActiveSeekPrefetch(-1L, null);
                 HlsDiagnostics.log("SEEK_PREFETCH_SKIPPED generation=" + requestSeekGeneration
                         + " reason=target_segment_not_mapped targetMs=" + targetPositionMs);
                 return;
@@ -768,6 +770,7 @@ final class CatchupHlsRecovery {
 
             Future<?> currentTask = activeSeekPrefetchTask;
             if (activeSeekPrefetchSequence == selectedSequence
+                    && selectedSegment.uri.equals(activeSeekPrefetchUri)
                     && currentTask != null
                     && !currentTask.isCancelled()
                     && (!currentTask.isDone() || activeSeekPrefetchComplete)) {
@@ -779,7 +782,7 @@ final class CatchupHlsRecovery {
                 return;
             }
 
-            cancelActiveSeekPrefetch(selectedSequence);
+            cancelActiveSeekPrefetch(selectedSequence, selectedSegment.uri);
             final long taskGeneration = seekPrefetchGeneration.get();
             HlsDiagnostics.log("SEEK_PREFETCH_QUEUED generation=" + requestSeekGeneration
                     + " taskGeneration=" + taskGeneration
@@ -866,12 +869,14 @@ final class CatchupHlsRecovery {
                             activeSeekPrefetchComplete = completedSuccessfully;
                             if (!completedSuccessfully) {
                                 activeSeekPrefetchSequence = -1L;
+                                activeSeekPrefetchUri = null;
                             }
                         }
                     }
                 });
             } catch (RejectedExecutionException rejected) {
                 activeSeekPrefetchSequence = -1L;
+                activeSeekPrefetchUri = null;
                 activeSeekPrefetchComplete = false;
                 HlsDiagnostics.log("SEEK_PREFETCH_REJECTED generation="
                         + requestSeekGeneration + " reason=executor_stopped");
@@ -882,6 +887,7 @@ final class CatchupHlsRecovery {
 
         synchronized void stopSeekPrefetch() {
             activeSeekPrefetchSequence = -1L;
+            activeSeekPrefetchUri = null;
             activeSeekPrefetchComplete = false;
             seekPrefetchGeneration.incrementAndGet();
             Future<?> task = activeSeekPrefetchTask;
