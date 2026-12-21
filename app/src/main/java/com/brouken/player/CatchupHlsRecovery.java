@@ -986,7 +986,8 @@ final class CatchupHlsRecovery {
             long nextRefreshMs = 0L;
             String key = playlistSnapshotKey(playlistUri);
             while (true) {
-                if (seekState != null && requestSeekGeneration != seekState.getSeekGeneration()) {
+                if (seekState != null && requestSeekGeneration != seekState.getSeekGeneration()
+                        && !(preserveRequestedSequence && isActiveSeekPrefetchSequence(sequence))) {
                     HlsDiagnostics.log("SEEK_REFRESH_WAIT_SUPERSEDED requestGeneration="
                             + requestSeekGeneration + " currentGeneration="
                             + seekState.getSeekGeneration() + " sequence=" + sequence);
