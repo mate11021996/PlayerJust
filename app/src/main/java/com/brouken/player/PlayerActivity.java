@@ -1686,9 +1686,7 @@ public class PlayerActivity extends Activity {
                     && state == Player.STATE_BUFFERING
                     && previousState == Player.STATE_READY
                     && catchupHasPlayed
-                    && player.getPlayWhenReady()
-                    && (catchupSeekLoadControl == null
-                        || !catchupSeekLoadControl.isSeekOverrideActive())) {
+                    && player.getPlayWhenReady()) {
                 long currentPositionMs = player.getCurrentPosition();
                 long bufferedPositionMs = player.getBufferedPosition();
                 long bufferAheadMs = bufferedPositionMs == C.TIME_UNSET
@@ -1704,6 +1702,8 @@ public class PlayerActivity extends Activity {
                             + currentPositionMs + " bufferedPositionMs=" + bufferedPositionMs
                             + " bufferAheadMs=" + bufferAheadMs
                             + " previousState=" + previousState
+                            + " seekOverrideActive=" + (catchupSeekLoadControl != null
+                                && catchupSeekLoadControl.isSeekOverrideActive())
                             + " seekGeneration=" + (catchupSeekLoadControl == null
                                 ? -1L : catchupSeekLoadControl.getSeekGeneration()));
                 }
