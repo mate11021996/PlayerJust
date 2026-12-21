@@ -875,6 +875,9 @@ final class CatchupHlsRecovery {
      */
     private static final class SegmentRetryDataSource implements DataSource {
         private static final long[] TRANSIENT_RETRY_DELAYS_MS = {200, 500, 900};
+        // Media3 already chooses the HLS chunk containing the seek target. Keep its
+        // request on a shorter recovery path instead of starting a duplicate download.
+        private static final long[] SEEK_TARGET_RETRY_DELAYS_MS = {100, 200, 350};
 
         private final DataSource upstream;
         private final RecoveryController controller;
@@ -895,6 +898,20 @@ final class CatchupHlsRecovery {
             this.controller = controller;
             this.dataType = dataType;
             this.seekState = seekState;
+        }
+
+        private boolean isCurrentSeekTargetRequest() {
+            if (seekState == null || dataType != C.DATA_TYPE_MEDIA
+                    || targetPositionMs == C.TIME_UNSET || requestSeekGeneration != seekState.getSeekGeneration()) {
+                return false;
+            }
+            long elapsedMs = seekState.getSeekElapsedRealtimeMs();
+            return elapsedMs != C.TIME_UNSET && elapsedMs <= 10_000L;
+        }
+
+        private long[] retryDelaysForCurrentRequest() {
+            return isCurrentSeekTargetRequest()
+                    ? SEEK_TARGET_RETRY_DELAYS_MS : TRANSIENT_RETRY_DELAYS_MS;
         }
 
         private boolean wasSupersededBySeek() {
@@ -1032,8 +1049,9 @@ final class CatchupHlsRecovery {
                         continue;
                     }
 
-                    if (isTransient(error) && transientRetryIndex < TRANSIENT_RETRY_DELAYS_MS.length) {
-                        long waitMs = TRANSIENT_RETRY_DELAYS_MS[transientRetryIndex++];
+                    long[] retryDelays = retryDelaysForCurrentRequest();
+                    if (isTransient(error) && transientRetryIndex < retryDelays.length) {
+                        long waitMs = retryDelays[transientRetryIndex++];
                         Log.w(TAG, "HLS segment open interrupted; retry " + transientRetryIndex
                                 + "/" + TRANSIENT_RETRY_DELAYS_MS.length + " after " + waitMs
                                 + " ms: " + safeUri(currentSpec.uri), error);
@@ -1079,10 +1097,11 @@ final class CatchupHlsRecovery {
             HlsDiagnostics.log("SEGMENT_READ_ERROR uri="
                     + safeUri(segmentBaseSpec == null ? null : segmentBaseSpec.uri)
                     + " bytesRead=" + bytesRead + " " + describeHttpFailure(error));
-            if (!isTransient(error) || transientRetryIndex >= TRANSIENT_RETRY_DELAYS_MS.length) {
+            long[] retryDelays = retryDelaysForCurrentRequest();
+            if (!isTransient(error) || transientRetryIndex >= retryDelays.length) {
                 throw error;
             }
-            long waitMs = TRANSIENT_RETRY_DELAYS_MS[transientRetryIndex++];
+            long waitMs = retryDelays[transientRetryIndex++];
             DataSpec resumeSpec = resumeAt(segmentBaseSpec, bytesRead);
             Log.w(TAG, "HLS segment read interrupted at byte " + bytesRead
                     + "; retry " + transientRetryIndex + "/" + TRANSIENT_RETRY_DELAYS_MS.length
