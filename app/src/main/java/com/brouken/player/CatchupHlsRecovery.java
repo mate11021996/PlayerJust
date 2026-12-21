@@ -37,6 +37,10 @@ import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.atomic.AtomicLong;
 import java.lang.ref.WeakReference;
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Proxy;
@@ -52,6 +56,8 @@ final class CatchupHlsRecovery {
     // The live playlist is refreshed independently by Media3's tracker.
     private static final long[] RETRY_DELAYS_MS = {150, 300, 600, 1000};
     private static final long SEEK_SEGMENT_CACHE_BYTES = 64L * 1024L * 1024L;
+    private static final long MAX_SEEK_PREFETCH_BYTES = 32L * 1024L * 1024L;
+    private static final int SEEK_PREFETCH_READ_BUFFER_BYTES = 64 * 1024;
     private static SimpleCache sharedSeekSegmentCache;
     private CatchupHlsRecovery() {}
 
@@ -79,8 +85,13 @@ final class CatchupHlsRecovery {
                 ? new CacheDataSource.Factory()
                         .setCache(getSeekSegmentCache(context))
                         .setUpstreamDataSourceFactory(growingDataSourceFactory)
-                        .setFlags(CacheDataSource.FLAG_IGNORE_CACHE_ON_ERROR)
+                        .setFlags(CacheDataSource.FLAG_IGNORE_CACHE_ON_ERROR | CacheDataSource.FLAG_BLOCK_ON_CACHE)
                 : null;
+
+        controller.setSeekCacheDataSourceFactory(seekCacheFactory);
+        if (seekState != null && seekCacheFactory != null) {
+            seekState.setSeekListener(controller::onSeekRequested);
+        }
 
         HlsDataSourceFactory hlsDataSourceFactory = dataType -> {
             DataSource source = dataType == C.DATA_TYPE_MANIFEST || seekCacheFactory == null
@@ -117,6 +128,7 @@ final class CatchupHlsRecovery {
                                 (proxy, method, args) -> {
                                     if ("stop".equals(method.getName())) {
                                         controller.stopBackgroundPlaylistRefresh();
+                                        controller.stopSeekPrefetch();
                                     }
                                     try {
                                         return method.invoke(delegate, args);
@@ -274,14 +286,44 @@ final class CatchupHlsRecovery {
         private volatile PlaylistSnapshot latestPlaylistSnapshot;
         private volatile Uri latestPlaylistSnapshotUri;
         private final Map<String, PlaylistSnapshot> playlistSnapshots = new HashMap<>();
+        private final AtomicLong seekPrefetchGeneration = new AtomicLong();
+        private final ExecutorService seekPrefetchExecutor = Executors.newSingleThreadExecutor(runnable -> {
+            Thread thread = new Thread(runnable, "PlayerJust-HLS-seek-prefetch");
+            thread.setDaemon(true);
+            return thread;
+        });
+        private volatile DataSource.Factory seekCacheDataSourceFactory;
+        private volatile DataSource activeSeekPrefetchSource;
+        private volatile Future<?> activeSeekPrefetchTask;
+
+        private static final class SegmentTiming {
+            final Uri uri;
+            final long startMs;
+            final long endMs;
+
+            SegmentTiming(Uri uri, long startMs, long endMs) {
+                this.uri = uri;
+                this.startMs = startMs;
+                this.endMs = endMs;
+            }
+        }
 
         private static final class PlaylistSnapshot {
             final long version;
             final Map<Long, Uri> segmentsBySequence;
             final Map<String, Long> sequenceByUri;
-            PlaylistSnapshot(long version, Map<Long, Uri> segmentsBySequence) {
+            final Map<Long, SegmentTiming> timingBySequence;
+            final long timelineDurationMs;
+            final boolean hasCompleteTimelineIndex;
+
+            PlaylistSnapshot(long version, Map<Long, Uri> segmentsBySequence,
+                             Map<Long, SegmentTiming> timingBySequence,
+                             long timelineDurationMs, boolean hasCompleteTimelineIndex) {
                 this.version = version;
                 this.segmentsBySequence = segmentsBySequence;
+                this.timingBySequence = timingBySequence;
+                this.timelineDurationMs = timelineDurationMs;
+                this.hasCompleteTimelineIndex = hasCompleteTimelineIndex;
                 this.sequenceByUri = new HashMap<>();
                 for (Map.Entry<Long, Uri> entry : segmentsBySequence.entrySet()) {
                     sequenceByUri.put(entry.getValue().toString(), entry.getKey());
@@ -422,18 +464,49 @@ final class CatchupHlsRecovery {
             }
 
             Map<Long, Uri> segments = new LinkedHashMap<>();
+            Map<Long, SegmentTiming> segmentTimings = new LinkedHashMap<>();
             long sequence = mediaSequence;
+            long cumulativeDurationMs = 0L;
+            long pendingDurationMs = C.TIME_UNSET;
+            boolean completeTimelineIndex = true;
             boolean nextLineIsSegmentUri = false;
             String[] lines = body.split("\\r?\\n");
             for (String line : lines) {
                 if (line.startsWith("#EXTINF:")) {
                     nextLineIsSegmentUri = true;
+                    pendingDurationMs = C.TIME_UNSET;
+                    int colon = line.indexOf(':');
+                    int comma = line.indexOf(',', colon + 1);
+                    String durationText = line.substring(colon + 1,
+                            comma >= 0 ? comma : line.length()).trim();
+                    try {
+                        double seconds = Double.parseDouble(durationText);
+                        if (Double.isFinite(seconds) && seconds > 0.0 && seconds <= 86_400.0) {
+                            pendingDurationMs = Math.max(1L, Math.round(seconds * 1000.0));
+                        } else {
+                            completeTimelineIndex = false;
+                        }
+                    } catch (NumberFormatException malformedDuration) {
+                        completeTimelineIndex = false;
+                    }
                 } else if (nextLineIsSegmentUri && !line.isEmpty() && !line.startsWith("#")) {
                     Uri segmentUri = UriUtil.resolveToUri(uri.toString(), line.trim());
-                    segments.put(sequence++, segmentUri);
+                    segments.put(sequence, segmentUri);
+                    if (pendingDurationMs != C.TIME_UNSET) {
+                        long endMs = cumulativeDurationMs + pendingDurationMs;
+                        segmentTimings.put(sequence,
+                                new SegmentTiming(segmentUri, cumulativeDurationMs, endMs));
+                        cumulativeDurationMs = endMs;
+                    } else {
+                        completeTimelineIndex = false;
+                    }
+                    sequence++;
+                    pendingDurationMs = C.TIME_UNSET;
                     nextLineIsSegmentUri = false;
                 }
             }
+            completeTimelineIndex = completeTimelineIndex
+                    && !segments.isEmpty() && segmentTimings.size() == segments.size();
             if (segments.isEmpty()) {
                 Log.w(TAG, "Playlist parse found no segments: uri=" + uri + ", bytes=" + bytes.length);
                 return;
@@ -441,7 +514,9 @@ final class CatchupHlsRecovery {
 
             String key = playlistSnapshotKey(uri);
             playlistVersion++;
-            PlaylistSnapshot snapshot = new PlaylistSnapshot(playlistVersion, segments);
+            PlaylistSnapshot snapshot = new PlaylistSnapshot(
+                    playlistVersion, segments, segmentTimings,
+                    cumulativeDurationMs, completeTimelineIndex);
             playlistSnapshots.put(key, snapshot);
             latestPlaylistSnapshot = snapshot;
             latestPlaylistSnapshotUri = uri;
@@ -449,9 +524,155 @@ final class CatchupHlsRecovery {
             notifyAll();
             HlsDiagnostics.log("PLAYLIST_PARSED uri=" + safeUri(uri) + " mediaSequence=" + mediaSequence
                     + " segments=" + segments.size() + " version=" + playlistVersion
+                    + " timelineIndexed=" + segmentTimings.size()
+                    + " timelineDurationMs=" + cumulativeDurationMs
+                    + " timelineIndexComplete=" + completeTimelineIndex
                     + " targetDuration=" + tagValue(body, "#EXT-X-TARGETDURATION:")
                     + " endList=" + body.contains("#EXT-X-ENDLIST"));
             startBackgroundPlaylistRefresh();
+        }
+
+        void setSeekCacheDataSourceFactory(DataSource.Factory factory) {
+            seekCacheDataSourceFactory = factory;
+        }
+
+        void onSeekRequested(long targetPositionMs, long requestSeekGeneration) {
+            long taskGeneration = seekPrefetchGeneration.incrementAndGet();
+            Future<?> previousTask = activeSeekPrefetchTask;
+            activeSeekPrefetchTask = null;
+            if (previousTask != null) previousTask.cancel(true);
+
+            DataSource previousSource = activeSeekPrefetchSource;
+            activeSeekPrefetchSource = null;
+            closeQuietly(previousSource);
+
+            DataSource.Factory cacheFactory = seekCacheDataSourceFactory;
+            if (cacheFactory == null || targetPositionMs == C.TIME_UNSET || targetPositionMs < 0L) {
+                HlsDiagnostics.log("SEEK_PREFETCH_SKIPPED generation=" + requestSeekGeneration
+                        + " reason=unavailable_or_invalid_target");
+                return;
+            }
+
+            SegmentTiming targetSegment;
+            Long targetSequence;
+            synchronized (this) {
+                PlaylistSnapshot snapshot = latestPlaylistSnapshot;
+                if (snapshot == null || !snapshot.hasCompleteTimelineIndex) {
+                    HlsDiagnostics.log("SEEK_PREFETCH_SKIPPED generation=" + requestSeekGeneration
+                            + " reason=playlist_timing_index_unavailable");
+                    return;
+                }
+                if (targetPositionMs >= snapshot.timelineDurationMs) {
+                    HlsDiagnostics.log("SEEK_PREFETCH_SKIPPED generation=" + requestSeekGeneration
+                            + " reason=target_outside_playlist targetMs=" + targetPositionMs
+                            + " playlistDurationMs=" + snapshot.timelineDurationMs);
+                    return;
+                }
+                targetSegment = null;
+                targetSequence = null;
+                for (Map.Entry<Long, SegmentTiming> entry : snapshot.timingBySequence.entrySet()) {
+                    SegmentTiming timing = entry.getValue();
+                    if (targetPositionMs >= timing.startMs && targetPositionMs < timing.endMs) {
+                        targetSequence = entry.getKey();
+                        targetSegment = timing;
+                        break;
+                    }
+                }
+            }
+
+            if (targetSegment == null || targetSequence == null) {
+                HlsDiagnostics.log("SEEK_PREFETCH_SKIPPED generation=" + requestSeekGeneration
+                        + " reason=target_segment_not_mapped targetMs=" + targetPositionMs);
+                return;
+            }
+
+            final SegmentTiming selectedSegment = targetSegment;
+            final long selectedSequence = targetSequence;
+            HlsDiagnostics.log("SEEK_PREFETCH_QUEUED generation=" + requestSeekGeneration
+                    + " sequence=" + selectedSequence
+                    + " targetMs=" + targetPositionMs
+                    + " segmentStartMs=" + selectedSegment.startMs
+                    + " segmentEndMs=" + selectedSegment.endMs);
+
+            Future<?> task = seekPrefetchExecutor.submit(() -> {
+                DataSource source = new SegmentRetryDataSource(
+                        cacheFactory.createDataSource(), this, C.DATA_TYPE_MEDIA,
+                        null, requestSeekGeneration);
+                // The worker is generation-bound: it may never turn an old queued seek
+                // into a download for a newer target.
+                try {
+                    if (taskGeneration != seekPrefetchGeneration.get()) {
+                        closeQuietly(source);
+                        return;
+                    }
+                    activeSeekPrefetchSource = source;
+                    if (taskGeneration != seekPrefetchGeneration.get()) {
+                        closeQuietly(source);
+                        return;
+                    }
+                    long startedAt = android.os.SystemClock.elapsedRealtime();
+                    long declaredLength = source.open(new DataSpec(selectedSegment.uri));
+                    if (declaredLength != C.LENGTH_UNSET && declaredLength > MAX_SEEK_PREFETCH_BYTES) {
+                        HlsDiagnostics.log("SEEK_PREFETCH_SKIPPED generation=" + requestSeekGeneration
+                                + " sequence=" + selectedSequence
+                                + " reason=segment_too_large declaredBytes=" + declaredLength);
+                        return;
+                    }
+
+                    HlsDiagnostics.log("SEEK_PREFETCH_OPENED generation=" + requestSeekGeneration
+                            + " sequence=" + selectedSequence
+                            + " declaredBytes=" + declaredLength
+                            + " targetMs=" + targetPositionMs);
+                    byte[] buffer = new byte[SEEK_PREFETCH_READ_BUFFER_BYTES];
+                    long bytesRead = 0L;
+                    while (true) {
+                        if (taskGeneration != seekPrefetchGeneration.get()
+                                || Thread.currentThread().isInterrupted()) {
+                            throw new InterruptedIOException("Seek prefetch superseded");
+                        }
+                        int count = source.read(buffer, 0, buffer.length);
+                        if (count == C.RESULT_END_OF_INPUT) break;
+                        if (count > 0) {
+                            bytesRead += count;
+                            if (bytesRead > MAX_SEEK_PREFETCH_BYTES) {
+                                HlsDiagnostics.log("SEEK_PREFETCH_LIMIT_REACHED generation="
+                                        + requestSeekGeneration + " sequence=" + selectedSequence
+                                        + " bytesRead=" + bytesRead);
+                                return;
+                            }
+                        }
+                    }
+                    HlsDiagnostics.log("SEEK_PREFETCH_COMPLETE generation=" + requestSeekGeneration
+                            + " sequence=" + selectedSequence
+                            + " bytesRead=" + bytesRead
+                            + " elapsedMs=" + Math.max(0L,
+                                android.os.SystemClock.elapsedRealtime() - startedAt));
+                } catch (IOException error) {
+                    if (taskGeneration == seekPrefetchGeneration.get()) {
+                        HlsDiagnostics.log("SEEK_PREFETCH_FAILED generation=" + requestSeekGeneration
+                                + " sequence=" + selectedSequence
+                                + " " + describeHttpFailure(error));
+                    } else {
+                        HlsDiagnostics.log("SEEK_PREFETCH_CANCELLED generation="
+                                + requestSeekGeneration + " sequence=" + selectedSequence);
+                    }
+                } finally {
+                    closeQuietly(source);
+                    if (activeSeekPrefetchSource == source) activeSeekPrefetchSource = null;
+                }
+            });
+            activeSeekPrefetchTask = task;
+        }
+
+        void stopSeekPrefetch() {
+            seekPrefetchGeneration.incrementAndGet();
+            Future<?> task = activeSeekPrefetchTask;
+            activeSeekPrefetchTask = null;
+            if (task != null) task.cancel(true);
+            DataSource source = activeSeekPrefetchSource;
+            activeSeekPrefetchSource = null;
+            closeQuietly(source);
+            seekPrefetchExecutor.shutdownNow();
         }
 
         synchronized Long findSequenceForSegment(Uri segmentUri) {
@@ -536,7 +757,8 @@ final class CatchupHlsRecovery {
         synchronized SegmentReplacement awaitUpdatedSegment(Uri playlistUri, long sequence, Uri failedUri,
                                                               long previousVersion, long timeoutMs,
                                                               SeekAwareLoadControl seekState,
-                                                              long requestSeekGeneration)
+                                                              long requestSeekGeneration,
+                                                              boolean preserveRequestedSequence)
                 throws IOException {
             long deadline = android.os.SystemClock.elapsedRealtime() + timeoutMs;
             long nextRefreshMs = 0L;
@@ -561,9 +783,18 @@ final class CatchupHlsRecovery {
                         return new SegmentReplacement(sequence, updatedUri);
                     }
 
-                    // The server still advertises the failed URI, or has already removed
-                    // that sequence. Continue from the next segment present in the refreshed
-                    // playlist instead of requesting the same known-bad URL again.
+                    // During a user seek, changing to a later sequence would silently
+                    // move playback away from the requested timestamp. Keep the requested
+                    // sequence authoritative; normal playback retains the old skip-forward
+                    // recovery behavior.
+                    if (preserveRequestedSequence) {
+                        HlsDiagnostics.log("SEEK_TARGET_SEGMENT_STILL_UNAVAILABLE sequence="
+                                + sequence + " preserveTarget=true");
+                        return null;
+                    }
+
+                    // For ordinary playback only, continue from the next segment present
+                    // in the refreshed playlist instead of requesting the same known-bad URL.
                     for (Map.Entry<Long, Uri> entry : snapshot.segmentsBySequence.entrySet()) {
                         if (entry.getKey() > sequence) {
                             Log.w(TAG, "Skipping unavailable segment sequence " + sequence
@@ -913,6 +1144,7 @@ final class CatchupHlsRecovery {
         private final RecoveryController controller;
         private final int dataType;
         private final SeekAwareLoadControl seekState;
+        private final long expectedSeekGeneration;
         private long requestSeekGeneration;
         private long requestStartedAtRealtimeMs;
         private long targetPositionMs = C.TIME_UNSET;
@@ -924,10 +1156,23 @@ final class CatchupHlsRecovery {
 
         SegmentRetryDataSource(DataSource upstream, RecoveryController controller, int dataType,
                                 SeekAwareLoadControl seekState) {
+            this(upstream, controller, dataType, seekState, C.TIME_UNSET);
+        }
+
+        SegmentRetryDataSource(DataSource upstream, RecoveryController controller, int dataType,
+                                SeekAwareLoadControl seekState, long expectedSeekGeneration) {
             this.upstream = upstream;
             this.controller = controller;
             this.dataType = dataType;
             this.seekState = seekState;
+            this.expectedSeekGeneration = expectedSeekGeneration;
+        }
+
+        private boolean isCurrentSeekTargetRequest() {
+            return seekState != null && dataType == C.DATA_TYPE_MEDIA
+                    && requestSeekGeneration == seekState.getSeekGeneration()
+                    && targetPositionMs != C.TIME_UNSET
+                    && seekState.getSeekElapsedRealtimeMs() != C.TIME_UNSET;
         }
 
         private boolean wasSupersededBySeek() {
@@ -969,8 +1214,14 @@ final class CatchupHlsRecovery {
 
         @Override
         public long open(DataSpec dataSpec) throws IOException {
+            if (seekState != null && expectedSeekGeneration != C.TIME_UNSET
+                    && expectedSeekGeneration != seekState.getSeekGeneration()) {
+                throw new InterruptedIOException("HLS seek prefetch superseded before open");
+            }
             segmentBaseSpec = dataSpec;
-            requestSeekGeneration = seekState == null ? 0L : seekState.getSeekGeneration();
+            requestSeekGeneration = expectedSeekGeneration != C.TIME_UNSET
+                    ? expectedSeekGeneration
+                    : (seekState == null ? 0L : seekState.getSeekGeneration());
             requestStartedAtRealtimeMs = android.os.SystemClock.elapsedRealtime();
             targetPositionMs = seekState == null ? C.TIME_UNSET : seekState.getSeekTargetPositionMs();
             completionLogged = false;
@@ -1047,7 +1298,8 @@ final class CatchupHlsRecovery {
                         if (segmentSequence != null && playlistUri != null) {
                             RecoveryController.SegmentReplacement replacement = controller.awaitUpdatedSegment(
                                     playlistUri, segmentSequence, failedUri, previousVersion,
-                                    Math.max(2500L, waitMs), seekState, requestSeekGeneration);
+                                    Math.max(2500L, waitMs), seekState, requestSeekGeneration,
+                                    isCurrentSeekTargetRequest());
                             if (replacement != null) {                                currentSpec = currentSpec.buildUpon().setUri(replacement.uri).build();
                                 segmentBaseSpec = segmentBaseSpec.buildUpon()
                                         .setUri(replacement.uri)
@@ -1087,7 +1339,8 @@ final class CatchupHlsRecovery {
                         RecoveryController.SegmentReplacement replacement =
                                 controller.awaitUpdatedSegment(playlistUri, segmentSequence,
                                         currentSpec.uri, previousVersion, 2500L,
-                                        seekState, requestSeekGeneration);
+                                        seekState, requestSeekGeneration,
+                                        isCurrentSeekTargetRequest());
                         if (replacement != null) {
                             currentSpec = currentSpec.buildUpon().setUri(replacement.uri).build();
                             segmentBaseSpec = segmentBaseSpec.buildUpon()
