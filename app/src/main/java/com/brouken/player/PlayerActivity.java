@@ -127,6 +127,11 @@ public class PlayerActivity extends Activity {
     public CustomPlayerView playerView;
     public static ExoPlayer player;
     private SeekAwareLoadControl catchupSeekLoadControl;
+    private boolean catchupHlsPlayback;
+    private boolean catchupHasPlayed;
+    private boolean catchupEdgeFrameHeld;
+    private int lastPlaybackState = Player.STATE_IDLE;
+    private static final long CATCHUP_EDGE_BUFFER_AHEAD_MS = 8_000L;
 
     // Accumulate rapid +/-10-second key presses into one exact seek.
     private static final long KEY_SEEK_DEBOUNCE_MS = 180L;
@@ -1222,6 +1227,15 @@ public class PlayerActivity extends Activity {
         }
         pendingKeySeekPosition = C.TIME_UNSET;
         catchupSeekLoadControl = null;
+        catchupHlsPlayback = false;
+        catchupHasPlayed = false;
+        catchupEdgeFrameHeld = false;
+        lastPlaybackState = Player.STATE_IDLE;
+        if (playerView != null) {
+            // A newly selected item must not inherit the previous item's video frame.
+            playerView.setKeepContentOnPlayerReset(false);
+            playerView.setShowBuffering(PlayerView.SHOW_BUFFERING_NEVER);
+        }
         catchupRecoveryAttempts = 0;
         boolean isNetworkUri = Utils.isSupportedNetworkUri(mPrefs.mediaUri);
         haveMedia = mPrefs.mediaUri != null;
@@ -1298,6 +1312,14 @@ public class PlayerActivity extends Activity {
                     || (mediaPath != null && mediaPath.toLowerCase(Locale.ROOT).endsWith(".m3u8"));
             if (isHlsSource) {
                 boolean catchupHlsSource = isLikelyCatchupUrl();
+                catchupHlsPlayback = catchupHlsSource;
+                playerView.setKeepContentOnPlayerReset(catchupHlsPlayback);
+                playerView.setShowBuffering(catchupHlsPlayback
+                        ? PlayerView.SHOW_BUFFERING_WHEN_PLAYING
+                        : PlayerView.SHOW_BUFFERING_NEVER);
+                HlsDiagnostics.log("CATCHUP_FRAME_HOLD_CONFIG enabled=" + catchupHlsPlayback
+                        + " keepContentOnReset=" + catchupHlsPlayback
+                        + " bufferingMode=" + (catchupHlsPlayback ? "WHEN_PLAYING" : "NEVER"));
                 if (catchupHlsSource) {
                     // Keep a one-minute forward reserve and allow it to grow to two
                     // minutes. Media3 still downloads through its normal HLS loader;
@@ -1607,6 +1629,9 @@ public class PlayerActivity extends Activity {
         @Override
         public void onIsPlayingChanged(boolean isPlaying) {
             playerView.setKeepScreenOn(isPlaying);
+            if (isPlaying && catchupHlsPlayback) {
+                catchupHasPlayed = true;
+            }
             if (isPlaying && catchupSeekLoadControl != null) {
                 catchupSeekLoadControl.onPlaybackStarted(
                         player != null ? player.getCurrentPosition() : C.TIME_UNSET);
@@ -1656,6 +1681,42 @@ public class PlayerActivity extends Activity {
         @SuppressLint("SourceLockedOrientationActivity")
         @Override
         public void onPlaybackStateChanged(int state) {
+            final int previousState = lastPlaybackState;
+            if (catchupHlsPlayback && player != null
+                    && state == Player.STATE_BUFFERING
+                    && previousState == Player.STATE_READY
+                    && catchupHasPlayed
+                    && player.getPlayWhenReady()
+                    && (catchupSeekLoadControl == null
+                        || !catchupSeekLoadControl.isSeekOverrideActive())) {
+                long currentPositionMs = player.getCurrentPosition();
+                long bufferedPositionMs = player.getBufferedPosition();
+                long bufferAheadMs = bufferedPositionMs == C.TIME_UNSET
+                        ? C.TIME_UNSET : Math.max(0L, bufferedPositionMs - currentPositionMs);
+                if (bufferAheadMs != C.TIME_UNSET
+                        && bufferAheadMs <= CATCHUP_EDGE_BUFFER_AHEAD_MS) {
+                    catchupEdgeFrameHeld = true;
+                    // Keep the last decoded picture visible while Media3 waits for the
+                    // next appended HLS segment. Do not pause or seek: playWhenReady stays
+                    // true, so Media3 resumes automatically when the playlist advances.
+                    playerView.setShowBuffering(PlayerView.SHOW_BUFFERING_NEVER);
+                    HlsDiagnostics.log("CATCHUP_EDGE_FRAME_HOLD_START positionMs="
+                            + currentPositionMs + " bufferedPositionMs=" + bufferedPositionMs
+                            + " bufferAheadMs=" + bufferAheadMs
+                            + " previousState=" + previousState
+                            + " seekGeneration=" + (catchupSeekLoadControl == null
+                                ? -1L : catchupSeekLoadControl.getSeekGeneration()));
+                }
+            }
+            if (catchupHlsPlayback && catchupEdgeFrameHeld && state == Player.STATE_READY) {
+                catchupEdgeFrameHeld = false;
+                playerView.setShowBuffering(PlayerView.SHOW_BUFFERING_WHEN_PLAYING);
+                HlsDiagnostics.log("CATCHUP_EDGE_FRAME_HOLD_END positionMs="
+                        + (player != null ? player.getCurrentPosition() : -1L)
+                        + " bufferedPositionMs="
+                        + (player != null ? player.getBufferedPosition() : -1L));
+            }
+            lastPlaybackState = state;
             HlsDiagnostics.log("PLAYER_STATE state=" + state
                     + " positionMs=" + (player != null ? player.getCurrentPosition() : -1)
                     + " durationMs=" + (player != null ? player.getDuration() : -1)
