@@ -133,21 +133,8 @@ public class PlayerActivity extends Activity {
     private boolean catchupSeekBufferingHidden;
     private int lastPlaybackState = Player.STATE_IDLE;
     private static final long CATCHUP_EDGE_BUFFER_AHEAD_MS = 8_000L;
-    // Hide only the brief spinner after an explicit catch-up seek. Show it again
-    // if the seek still has not recovered after this grace period.
-    private static final long CATCHUP_SEEK_BUFFERING_GRACE_MS = 1_500L;
-
-    private final Runnable restoreCatchupSeekBufferingIndicator = () -> {
-        if (!catchupSeekBufferingHidden || playerView == null
-                || !catchupHlsPlayback || catchupEdgeFrameHeld) {
-            return;
-        }
-        catchupSeekBufferingHidden = false;
-        playerView.setShowBuffering(PlayerView.SHOW_BUFFERING_WHEN_PLAYING);
-        HlsDiagnostics.log("CATCHUP_SEEK_BUFFERING_GRACE_END state="
-                + (player == null ? Player.STATE_IDLE : player.getPlaybackState()));
-    };
-
+    // Never show the buffering spinner for catch-up HLS. Loading continues normally;
+    // the last rendered video frame remains visible while Media3 waits for data.
     private void hideBriefCatchupSeekBuffering(long targetPositionMs, String reason) {
         if (!catchupHlsPlayback || !catchupHasPlayed || player == null
                 || !player.getPlayWhenReady() || playerView == null) {
@@ -155,12 +142,9 @@ public class PlayerActivity extends Activity {
         }
         catchupSeekBufferingHidden = true;
         playerView.setShowBuffering(PlayerView.SHOW_BUFFERING_NEVER);
-        playerView.removeCallbacks(restoreCatchupSeekBufferingIndicator);
-        playerView.postDelayed(restoreCatchupSeekBufferingIndicator,
-                CATCHUP_SEEK_BUFFERING_GRACE_MS);
         HlsDiagnostics.log("CATCHUP_SEEK_BUFFERING_HIDDEN reason=" + reason
                 + " targetPositionMs=" + targetPositionMs
-                + " graceMs=" + CATCHUP_SEEK_BUFFERING_GRACE_MS);
+                + " mode=NEVER");
     }
 
     // Accumulate rapid +/-10-second key presses into one exact seek.
@@ -1264,7 +1248,6 @@ public class PlayerActivity extends Activity {
         catchupSeekBufferingHidden = false;
         lastPlaybackState = Player.STATE_IDLE;
         if (playerView != null) {
-            playerView.removeCallbacks(restoreCatchupSeekBufferingIndicator);
             // A newly selected item must not inherit the previous item's video frame.
             playerView.setKeepContentOnPlayerReset(false);
             playerView.setShowBuffering(PlayerView.SHOW_BUFFERING_NEVER);
@@ -1347,12 +1330,10 @@ public class PlayerActivity extends Activity {
                 boolean catchupHlsSource = isLikelyCatchupUrl();
                 catchupHlsPlayback = catchupHlsSource;
                 playerView.setKeepContentOnPlayerReset(catchupHlsPlayback);
-                playerView.setShowBuffering(catchupHlsPlayback
-                        ? PlayerView.SHOW_BUFFERING_WHEN_PLAYING
-                        : PlayerView.SHOW_BUFFERING_NEVER);
+                playerView.setShowBuffering(PlayerView.SHOW_BUFFERING_NEVER);
                 HlsDiagnostics.log("CATCHUP_FRAME_HOLD_CONFIG enabled=" + catchupHlsPlayback
                         + " keepContentOnReset=" + catchupHlsPlayback
-                        + " bufferingMode=" + (catchupHlsPlayback ? "WHEN_PLAYING" : "NEVER"));
+                        + " bufferingMode=NEVER");
                 if (catchupHlsSource) {
                     // Keep a one-minute forward reserve and allow it to grow to two
                     // minutes. Media3 still downloads through its normal HLS loader;
@@ -1758,8 +1739,7 @@ public class PlayerActivity extends Activity {
                 final boolean wasSeekBufferingHidden = catchupSeekBufferingHidden;
                 catchupEdgeFrameHeld = false;
                 catchupSeekBufferingHidden = false;
-                playerView.removeCallbacks(restoreCatchupSeekBufferingIndicator);
-                playerView.setShowBuffering(PlayerView.SHOW_BUFFERING_WHEN_PLAYING);
+                playerView.setShowBuffering(PlayerView.SHOW_BUFFERING_NEVER);
                 if (wasEdgeFrameHeld) {
                     HlsDiagnostics.log("CATCHUP_EDGE_FRAME_HOLD_END positionMs="
                             + (player != null ? player.getCurrentPosition() : -1L)
