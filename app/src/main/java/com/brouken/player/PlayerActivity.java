@@ -139,7 +139,7 @@ public class PlayerActivity extends Activity {
             HlsDiagnostics.log("SEEK_APPLIED targetMs=" + target + " beforeMs=" + before
                     + " deltaMs=" + (target - before) + " parameters=EXACT");
             if (catchupSeekLoadControl != null) {
-                catchupSeekLoadControl.onSeekRequested();
+                catchupSeekLoadControl.onSeekRequested(target);
             }
             player.setSeekParameters(SeekParameters.EXACT);
             player.seekTo(target);
@@ -1608,7 +1608,8 @@ public class PlayerActivity extends Activity {
         public void onIsPlayingChanged(boolean isPlaying) {
             playerView.setKeepScreenOn(isPlaying);
             if (isPlaying && catchupSeekLoadControl != null) {
-                catchupSeekLoadControl.onPlaybackStarted();
+                catchupSeekLoadControl.onPlaybackStarted(
+                        player != null ? player.getCurrentPosition() : C.TIME_UNSET);
             }
 
             if (Utils.isPiPSupported(PlayerActivity.this)) {
@@ -1662,6 +1663,9 @@ public class PlayerActivity extends Activity {
             // Clear the buffering overlay whenever Media3 becomes ready again.
             // This also restores the Play/Pause control after catch-up HLS recovery.
             if (state == Player.STATE_READY) {
+                if (catchupSeekLoadControl != null && player != null) {
+                    catchupSeekLoadControl.onPlaybackReady(player.getCurrentPosition());
+                }
                 updateLoading(false);
             }
 
@@ -2186,7 +2190,7 @@ public class PlayerActivity extends Activity {
             frameRendered = false;
             if (player != null) {
                 if (catchupSeekLoadControl != null) {
-                    catchupSeekLoadControl.onSeekRequested();
+                    catchupSeekLoadControl.onSeekRequested(position);
                 }
                 player.seekTo(position);
             }
