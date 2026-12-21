@@ -879,10 +879,10 @@ final class CatchupHlsRecovery {
             if (targetMatcher.reset().find()) {
                 body = targetMatcher.replaceFirst("#EXT-X-TARGETDURATION:" + appliedTargetDuration);
             } else {
-                int firstLineEnd = body.indexOf('\\n');
+                int firstLineEnd = body.indexOf('\n');
                 if (firstLineEnd < 0) return bytes;
                 body = body.substring(0, firstLineEnd + 1)
-                        + "#EXT-X-TARGETDURATION:" + appliedTargetDuration + "\\n"
+                        + "#EXT-X-TARGETDURATION:" + appliedTargetDuration + "\n"
                         + body.substring(firstLineEnd + 1);
             }
 
