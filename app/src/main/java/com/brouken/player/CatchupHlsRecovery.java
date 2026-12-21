@@ -501,12 +501,20 @@ final class CatchupHlsRecovery {
         }
 
         synchronized SegmentReplacement awaitUpdatedSegment(Uri playlistUri, long sequence, Uri failedUri,
-                                                              long previousVersion, long timeoutMs)
+                                                              long previousVersion, long timeoutMs,
+                                                              SeekAwareLoadControl seekState,
+                                                              long requestSeekGeneration)
                 throws IOException {
             long deadline = android.os.SystemClock.elapsedRealtime() + timeoutMs;
             long nextRefreshMs = 0L;
             String key = playlistSnapshotKey(playlistUri);
             while (true) {
+                if (seekState != null && requestSeekGeneration != seekState.getSeekGeneration()) {
+                    HlsDiagnostics.log("SEEK_REFRESH_WAIT_SUPERSEDED requestGeneration="
+                            + requestSeekGeneration + " currentGeneration="
+                            + seekState.getSeekGeneration() + " sequence=" + sequence);
+                    throw new InterruptedIOException("HLS playlist refresh wait superseded by a newer seek");
+                }
                 PlaylistSnapshot snapshot = playlistSnapshots.get(key);
                 if ((snapshot == null || snapshot.version <= previousVersion)
                         && latestPlaylistSnapshot != null
@@ -554,7 +562,7 @@ final class CatchupHlsRecovery {
                 }
 
                 try {
-                    wait(Math.min(remaining, 250L));
+                    wait(Math.min(remaining, 50L));
                 } catch (InterruptedException interrupted) {
                     Thread.currentThread().interrupt();
                     throw new IOException("Interrupted while waiting for refreshed HLS playlist", interrupted);
@@ -873,6 +881,9 @@ final class CatchupHlsRecovery {
         private final int dataType;
         private final SeekAwareLoadControl seekState;
         private long requestSeekGeneration;
+        private long requestStartedAtRealtimeMs;
+        private long targetPositionMs = C.TIME_UNSET;
+        private boolean completionLogged;
         private DataSpec segmentBaseSpec;
         private long bytesRead;
         private long expectedLength = C.LENGTH_UNSET;
@@ -927,12 +938,29 @@ final class CatchupHlsRecovery {
         public long open(DataSpec dataSpec) throws IOException {
             segmentBaseSpec = dataSpec;
             requestSeekGeneration = seekState == null ? 0L : seekState.getSeekGeneration();
+            requestStartedAtRealtimeMs = android.os.SystemClock.elapsedRealtime();
+            targetPositionMs = seekState == null ? C.TIME_UNSET : seekState.getSeekTargetPositionMs();
+            completionLogged = false;
             bytesRead = 0L;
             expectedLength = C.LENGTH_UNSET;
             transientRetryIndex = 0;
+            Long requestedSequence = controller.findSequenceForSegment(dataSpec.uri);
+            long seekElapsedMs = seekState == null ? C.TIME_UNSET : seekState.getSeekElapsedRealtimeMs();
             HlsDiagnostics.log("SEGMENT_REQUEST dataType=" + dataType + " uri=" + safeUri(dataSpec.uri)
+                    + " sequence=" + requestedSequence
                     + " position=" + dataSpec.position + " length=" + dataSpec.length
-                    + " seekGeneration=" + requestSeekGeneration);
+                    + " seekGeneration=" + requestSeekGeneration
+                    + " seekTargetPositionMs=" + targetPositionMs
+                    + " seekElapsedMs=" + seekElapsedMs);
+            if (seekState != null && targetPositionMs != C.TIME_UNSET
+                    && seekElapsedMs != C.TIME_UNSET && seekElapsedMs <= 10_000L
+                    && dataType == C.DATA_TYPE_MEDIA) {
+                HlsDiagnostics.log("SEEK_SEGMENT_SELECTED generation=" + requestSeekGeneration
+                        + " sequence=" + requestedSequence
+                        + " targetPositionMs=" + targetPositionMs
+                        + " seekElapsedMs=" + seekElapsedMs
+                        + " selector=Media3_HLS");
+            }
             return openWithRecovery(dataSpec);
         }
 
@@ -947,11 +975,19 @@ final class CatchupHlsRecovery {
                 throwIfSuperseded();
                 try {
                     long length = upstream.open(currentSpec);
+                    throwIfSuperseded();
                     expectedLength = length == C.LENGTH_UNSET ? C.LENGTH_UNSET : bytesRead + length;
+                    long openDurationMs = Math.max(0L,
+                            android.os.SystemClock.elapsedRealtime() - requestStartedAtRealtimeMs);
+                    long seekElapsedMs = seekState == null ? C.TIME_UNSET : seekState.getSeekElapsedRealtimeMs();
                     HlsDiagnostics.log("SEGMENT_OPENED dataType=" + dataType
                             + " uri=" + safeUri(currentSpec.uri)
                             + " responseUri=" + safeUri(upstream.getUri())
                             + " length=" + length
+                            + " openDurationMs=" + openDurationMs
+                            + " seekGeneration=" + requestSeekGeneration
+                            + " seekTargetPositionMs=" + targetPositionMs
+                            + " seekElapsedMs=" + seekElapsedMs
                             + " contentType=" + contentType(upstream.getResponseHeaders()));
                     return length;
                 } catch (IOException error) {
@@ -976,7 +1012,7 @@ final class CatchupHlsRecovery {
                         if (segmentSequence != null && playlistUri != null) {
                             RecoveryController.SegmentReplacement replacement = controller.awaitUpdatedSegment(
                                     playlistUri, segmentSequence, failedUri, previousVersion,
-                                    Math.max(2500L, waitMs));
+                                    Math.max(2500L, waitMs), seekState, requestSeekGeneration);
                             if (replacement != null) {                                currentSpec = currentSpec.buildUpon().setUri(replacement.uri).build();
                                 segmentBaseSpec = segmentBaseSpec.buildUpon()
                                         .setUri(replacement.uri)
@@ -986,10 +1022,10 @@ final class CatchupHlsRecovery {
                                         + ": " + safeUri(replacement.uri));
                             } else {
                                 Log.w(TAG, "No replacement HLS segment found for sequence " + segmentSequence);
-                                sleepBeforeRetry(waitMs, "expired HLS segment");
+                                sleepForRetryIfCurrent(waitMs, "expired HLS segment");
                             }
                         } else {
-                            sleepBeforeRetry(waitMs, "expired HLS segment");
+                            sleepForRetryIfCurrent(waitMs, "expired HLS segment");
                         }
                         continue;
                     }
@@ -1015,7 +1051,8 @@ final class CatchupHlsRecovery {
                         long previousVersion = controller.getPlaylistVersion(playlistUri);
                         RecoveryController.SegmentReplacement replacement =
                                 controller.awaitUpdatedSegment(playlistUri, segmentSequence,
-                                        currentSpec.uri, previousVersion, 2500L);
+                                        currentSpec.uri, previousVersion, 2500L,
+                                        seekState, requestSeekGeneration);
                         if (replacement != null) {
                             currentSpec = currentSpec.buildUpon().setUri(replacement.uri).build();
                             segmentBaseSpec = segmentBaseSpec.buildUpon()
@@ -1068,6 +1105,17 @@ final class CatchupHlsRecovery {
                                     + " bytes; expected " + expectedLength));
                             continue;
                         }
+                        if (!completionLogged) {
+                            completionLogged = true;
+                            long elapsedMs = Math.max(0L,
+                                    android.os.SystemClock.elapsedRealtime() - requestStartedAtRealtimeMs);
+                            HlsDiagnostics.log("SEGMENT_READ_COMPLETE dataType=" + dataType
+                                    + " uri=" + safeUri(segmentBaseSpec == null ? null : segmentBaseSpec.uri)
+                                    + " bytesRead=" + bytesRead
+                                    + " elapsedMs=" + elapsedMs
+                                    + " seekGeneration=" + requestSeekGeneration
+                                    + " seekTargetPositionMs=" + targetPositionMs);
+                        }
                     }
                     return count;
                 } catch (IOException error) {
@@ -1088,6 +1136,18 @@ final class CatchupHlsRecovery {
 
         @Override
         public void close() throws IOException {
+            if (!completionLogged && requestStartedAtRealtimeMs > 0L && segmentBaseSpec != null) {
+                long elapsedMs = Math.max(0L,
+                        android.os.SystemClock.elapsedRealtime() - requestStartedAtRealtimeMs);
+                HlsDiagnostics.log("SEGMENT_READ_CLOSED dataType=" + dataType
+                        + " uri=" + safeUri(segmentBaseSpec.uri)
+                        + " bytesRead=" + bytesRead
+                        + " elapsedMs=" + elapsedMs
+                        + " seekGeneration=" + requestSeekGeneration
+                        + " currentSeekGeneration="
+                        + (seekState == null ? requestSeekGeneration : seekState.getSeekGeneration())
+                        + " completed=false");
+            }
             segmentBaseSpec = null;
             bytesRead = 0L;
             expectedLength = C.LENGTH_UNSET;
