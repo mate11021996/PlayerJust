@@ -1180,7 +1180,8 @@ final class CatchupHlsRecovery {
             return seekState != null && dataType == C.DATA_TYPE_MEDIA
                     && requestSeekGeneration == seekState.getSeekGeneration()
                     && targetPositionMs != C.TIME_UNSET
-                    && seekState.getSeekElapsedRealtimeMs() != C.TIME_UNSET;
+                    && seekState.getSeekElapsedRealtimeMs() != C.TIME_UNSET
+                    && seekState.getSeekElapsedRealtimeMs() <= 15_000L;
         }
 
         private boolean wasSupersededBySeek() {
