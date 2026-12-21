@@ -250,6 +250,9 @@ final class CatchupHlsRecovery {
         private volatile PlaylistSnapshot latestPlaylistSnapshot;
         private volatile Uri latestPlaylistSnapshotUri;
         private final Map<String, PlaylistSnapshot> playlistSnapshots = new HashMap<>();
+        // Timestamp the moment each playlist's published media edge advances. This
+        // measures the provider's real publication cadence, independently of EXTINF.
+        private final Map<String, Long> lastSequenceAdvanceElapsedMs = new HashMap<>();
 
         private static final class PlaylistSnapshot {
             final long version;
@@ -448,11 +451,26 @@ final class CatchupHlsRecovery {
                     + " lastSequence=" + newLastSequence
                     + " targetDuration=" + tagValue(body, "#EXT-X-TARGETDURATION:")
                     + " endList=" + body.contains("#EXT-X-ENDLIST"));
-            if (previousLastSequence != Long.MIN_VALUE
-                    && newLastSequence > previousLastSequence && edgeListener != null) {
+            if (previousLastSequence != Long.MIN_VALUE && newLastSequence > previousLastSequence) {
+                long nowElapsedMs = android.os.SystemClock.elapsedRealtime();
+                Long previousAdvanceElapsedMs = lastSequenceAdvanceElapsedMs.put(key, nowElapsedMs);
+                long addedSegments = newLastSequence - previousLastSequence;
+                if (previousAdvanceElapsedMs != null) {
+                    HlsDiagnostics.log("PLAYLIST_PUBLISH_CADENCE previousLastSequence="
+                            + previousLastSequence + " newLastSequence=" + newLastSequence
+                            + " addedSegments=" + addedSegments
+                            + " intervalMs=" + (nowElapsedMs - previousAdvanceElapsedMs));
+                } else {
+                    HlsDiagnostics.log("PLAYLIST_PUBLISH_CADENCE firstObservedAdvance=true"
+                            + " previousLastSequence=" + previousLastSequence
+                            + " newLastSequence=" + newLastSequence
+                            + " addedSegments=" + addedSegments);
+                }
                 HlsDiagnostics.log("PLAYLIST_EDGE_ADVANCED previousLastSequence="
                         + previousLastSequence + " newLastSequence=" + newLastSequence);
-                edgeListener.onPlaylistAdvanced(previousLastSequence, newLastSequence);
+                if (edgeListener != null) {
+                    edgeListener.onPlaylistAdvanced(previousLastSequence, newLastSequence);
+                }
             }
             startBackgroundPlaylistRefresh();
         }
@@ -834,6 +852,9 @@ final class CatchupHlsRecovery {
             double minSegmentSeconds = Double.MAX_VALUE;
             double maxSegmentSeconds = 0d;
             double totalSegmentSeconds = 0d;
+            double recentMaxSegmentSeconds = 0d;
+            final int recentWindowSize = 30;
+            java.util.ArrayDeque<Double> recentDurations = new java.util.ArrayDeque<>();
             int segmentCount = 0;
             while (segmentMatcher.find()) {
                 try {
@@ -845,16 +866,22 @@ final class CatchupHlsRecovery {
                     maxSegmentSeconds = Math.max(maxSegmentSeconds, duration);
                     totalSegmentSeconds += duration;
                     segmentCount++;
+                    recentDurations.addLast(duration);
+                    if (recentDurations.size() > recentWindowSize) recentDurations.removeFirst();
                 } catch (NumberFormatException ignored) {
                     // Ignore malformed EXTINF values; valid segments still determine the cadence.
                 }
             }
-            if (segmentCount == 0 || maxSegmentSeconds <= 0d) return bytes;
+            if (segmentCount == 0 || maxSegmentSeconds <= 0d || recentDurations.isEmpty()) return bytes;
+            for (Double duration : recentDurations) {
+                if (duration != null) recentMaxSegmentSeconds = Math.max(recentMaxSegmentSeconds, duration);
+            }
 
-            // HLS TARGETDURATION is an integer ceiling of the longest EXTINF value.
-            // This preserves the source's real segment cadence while correcting portals
-            // that advertise an unnecessarily large TARGETDURATION.
-            long detectedTargetDuration = Math.max(1L, (long) Math.ceil(maxSegmentSeconds));
+            // Old catch-up playlists can contain a few historical long segments even
+            // though the current live edge consists of short segments. Use only the
+            // newest 30 EXTINF entries to choose the reload target; keep a 10-second
+            // floor so short media segments do not cause excessive playlist polling.
+            long detectedTargetDuration = Math.max(10L, (long) Math.ceil(recentMaxSegmentSeconds));
             java.util.regex.Matcher targetMatcher = java.util.regex.Pattern
                     .compile("(?m)^#EXT-X-TARGETDURATION:(\\d+)[ \\t]*$")
                     .matcher(body);
@@ -871,6 +898,8 @@ final class CatchupHlsRecovery {
             HlsDiagnostics.log("CATCHUP_CADENCE_DETECTED segments=" + segmentCount
                     + " minExtinfSeconds=" + minSegmentSeconds
                     + " maxExtinfSeconds=" + maxSegmentSeconds
+                    + " recentWindowSize=" + recentDurations.size()
+                    + " recentMaxExtinfSeconds=" + recentMaxSegmentSeconds
                     + " averageExtinfSeconds=" + (totalSegmentSeconds / segmentCount)
                     + " advertisedTargetDuration=" + advertisedTargetDuration
                     + " appliedTargetDuration=" + appliedTargetDuration);
