@@ -23,6 +23,9 @@ final class SeekAwareLoadControl extends DefaultLoadControl {
 
     private volatile long seekOverrideUntilRealtimeMs = C.TIME_UNSET;
     private final AtomicLong seekGeneration = new AtomicLong();
+    private volatile long latestSeekTargetPositionMs = C.TIME_UNSET;
+    private volatile long latestSeekStartedAtRealtimeMs = C.TIME_UNSET;
+    private volatile long readyLoggedGeneration = -1L;
 
     SeekAwareLoadControl() {
         super(
@@ -37,21 +40,62 @@ final class SeekAwareLoadControl extends DefaultLoadControl {
                 false);
     }
 
+    void onSeekRequested(long targetPositionMs) {
+        long generation = seekGeneration.incrementAndGet();
+        latestSeekTargetPositionMs = targetPositionMs;
+        latestSeekStartedAtRealtimeMs = SystemClock.elapsedRealtime();
+        readyLoggedGeneration = -1L;
+        seekOverrideUntilRealtimeMs = latestSeekStartedAtRealtimeMs + SEEK_OVERRIDE_WINDOW_MS;
+        HlsDiagnostics.log("SEEK_WINDOW_STARTED generation=" + generation
+                + " targetPositionMs=" + targetPositionMs
+                + " overrideMs=" + SEEK_OVERRIDE_WINDOW_MS);
+    }
+
     void onSeekRequested() {
-        seekGeneration.incrementAndGet();
-        seekOverrideUntilRealtimeMs = SystemClock.elapsedRealtime() + SEEK_OVERRIDE_WINDOW_MS;
+        onSeekRequested(C.TIME_UNSET);
     }
 
     long getSeekGeneration() {
         return seekGeneration.get();
     }
 
+    long getSeekTargetPositionMs() {
+        return latestSeekTargetPositionMs;
+    }
+
+    long getSeekElapsedRealtimeMs() {
+        long startedAt = latestSeekStartedAtRealtimeMs;
+        return startedAt == C.TIME_UNSET
+                ? C.TIME_UNSET : Math.max(0L, SystemClock.elapsedRealtime() - startedAt);
+    }
+
     boolean isSeekOverrideActive() {
         return seekOverrideUntilRealtimeMs > SystemClock.elapsedRealtime();
     }
 
-    void onPlaybackStarted() {
+    void onPlaybackReady(long actualPositionMs) {
+        long generation = seekGeneration.get();
+        long startedAt = latestSeekStartedAtRealtimeMs;
+        if (startedAt == C.TIME_UNSET || readyLoggedGeneration == generation) return;
+        readyLoggedGeneration = generation;
+        HlsDiagnostics.log("SEEK_PLAYBACK_READY generation=" + generation
+                + " targetPositionMs=" + latestSeekTargetPositionMs
+                + " actualPositionMs=" + actualPositionMs
+                + " elapsedMs=" + Math.max(0L, SystemClock.elapsedRealtime() - startedAt));
+    }
+
+    void onPlaybackStarted(long actualPositionMs) {
+        long generation = seekGeneration.get();
+        long startedAt = latestSeekStartedAtRealtimeMs;
+        if (startedAt != C.TIME_UNSET) {
+            HlsDiagnostics.log("SEEK_PLAYBACK_RESUMED generation=" + generation
+                    + " targetPositionMs=" + latestSeekTargetPositionMs
+                    + " actualPositionMs=" + actualPositionMs
+                    + " elapsedMs=" + Math.max(0L, SystemClock.elapsedRealtime() - startedAt));
+        }
         seekOverrideUntilRealtimeMs = C.TIME_UNSET;
+        latestSeekStartedAtRealtimeMs = C.TIME_UNSET;
+        latestSeekTargetPositionMs = C.TIME_UNSET;
     }
 
     @Override
