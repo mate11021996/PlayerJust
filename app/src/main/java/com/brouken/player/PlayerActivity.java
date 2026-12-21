@@ -130,8 +130,38 @@ public class PlayerActivity extends Activity {
     private boolean catchupHlsPlayback;
     private boolean catchupHasPlayed;
     private boolean catchupEdgeFrameHeld;
+    private boolean catchupSeekBufferingHidden;
     private int lastPlaybackState = Player.STATE_IDLE;
     private static final long CATCHUP_EDGE_BUFFER_AHEAD_MS = 8_000L;
+    // Hide only the brief spinner after an explicit catch-up seek. Show it again
+    // if the seek still has not recovered after this grace period.
+    private static final long CATCHUP_SEEK_BUFFERING_GRACE_MS = 1_500L;
+
+    private final Runnable restoreCatchupSeekBufferingIndicator = () -> {
+        if (!catchupSeekBufferingHidden || playerView == null
+                || !catchupHlsPlayback || catchupEdgeFrameHeld) {
+            return;
+        }
+        catchupSeekBufferingHidden = false;
+        playerView.setShowBuffering(PlayerView.SHOW_BUFFERING_WHEN_PLAYING);
+        HlsDiagnostics.log("CATCHUP_SEEK_BUFFERING_GRACE_END state="
+                + (player == null ? Player.STATE_IDLE : player.getPlaybackState()));
+    };
+
+    private void hideBriefCatchupSeekBuffering(long targetPositionMs, String reason) {
+        if (!catchupHlsPlayback || !catchupHasPlayed || player == null
+                || !player.getPlayWhenReady() || playerView == null) {
+            return;
+        }
+        catchupSeekBufferingHidden = true;
+        playerView.setShowBuffering(PlayerView.SHOW_BUFFERING_NEVER);
+        playerView.removeCallbacks(restoreCatchupSeekBufferingIndicator);
+        playerView.postDelayed(restoreCatchupSeekBufferingIndicator,
+                CATCHUP_SEEK_BUFFERING_GRACE_MS);
+        HlsDiagnostics.log("CATCHUP_SEEK_BUFFERING_HIDDEN reason=" + reason
+                + " targetPositionMs=" + targetPositionMs
+                + " graceMs=" + CATCHUP_SEEK_BUFFERING_GRACE_MS);
+    }
 
     // Accumulate rapid +/-10-second key presses into one exact seek.
     private static final long KEY_SEEK_DEBOUNCE_MS = 180L;
@@ -145,6 +175,7 @@ public class PlayerActivity extends Activity {
                     + " deltaMs=" + (target - before) + " parameters=EXACT");
             if (catchupSeekLoadControl != null) {
                 catchupSeekLoadControl.onSeekRequested(target);
+                hideBriefCatchupSeekBuffering(target, "FAST_FORWARD");
             }
             player.setSeekParameters(SeekParameters.EXACT);
             player.seekTo(target);
@@ -1230,8 +1261,10 @@ public class PlayerActivity extends Activity {
         catchupHlsPlayback = false;
         catchupHasPlayed = false;
         catchupEdgeFrameHeld = false;
+        catchupSeekBufferingHidden = false;
         lastPlaybackState = Player.STATE_IDLE;
         if (playerView != null) {
+            playerView.removeCallbacks(restoreCatchupSeekBufferingIndicator);
             // A newly selected item must not inherit the previous item's video frame.
             playerView.setKeepContentOnPlayerReset(false);
             playerView.setShowBuffering(PlayerView.SHOW_BUFFERING_NEVER);
@@ -1682,6 +1715,17 @@ public class PlayerActivity extends Activity {
         @Override
         public void onPlaybackStateChanged(int state) {
             final int previousState = lastPlaybackState;
+            // Hide a short buffer caused by a recent catch-up seek. If it persists,
+            // the delayed callback restores the normal indicator; the growing-edge
+            // frame-hold path below intentionally keeps the spinner hidden until READY.
+            if (catchupHlsPlayback && catchupHasPlayed && player != null
+                    && state == Player.STATE_BUFFERING
+                    && player.getPlayWhenReady()
+                    && catchupSeekLoadControl != null
+                    && catchupSeekLoadControl.isSeekOverrideActive()) {
+                hideBriefCatchupSeekBuffering(
+                        catchupSeekLoadControl.getSeekTargetPositionMs(), "SEEK_BUFFERING");
+            }
             if (catchupHlsPlayback && player != null
                     && state == Player.STATE_BUFFERING
                     && previousState == Player.STATE_READY
@@ -1708,13 +1752,24 @@ public class PlayerActivity extends Activity {
                                 ? -1L : catchupSeekLoadControl.getSeekGeneration()));
                 }
             }
-            if (catchupHlsPlayback && catchupEdgeFrameHeld && state == Player.STATE_READY) {
+            if (catchupHlsPlayback && state == Player.STATE_READY
+                    && (catchupEdgeFrameHeld || catchupSeekBufferingHidden)) {
+                final boolean wasEdgeFrameHeld = catchupEdgeFrameHeld;
+                final boolean wasSeekBufferingHidden = catchupSeekBufferingHidden;
                 catchupEdgeFrameHeld = false;
+                catchupSeekBufferingHidden = false;
+                playerView.removeCallbacks(restoreCatchupSeekBufferingIndicator);
                 playerView.setShowBuffering(PlayerView.SHOW_BUFFERING_WHEN_PLAYING);
-                HlsDiagnostics.log("CATCHUP_EDGE_FRAME_HOLD_END positionMs="
-                        + (player != null ? player.getCurrentPosition() : -1L)
-                        + " bufferedPositionMs="
-                        + (player != null ? player.getBufferedPosition() : -1L));
+                if (wasEdgeFrameHeld) {
+                    HlsDiagnostics.log("CATCHUP_EDGE_FRAME_HOLD_END positionMs="
+                            + (player != null ? player.getCurrentPosition() : -1L)
+                            + " bufferedPositionMs="
+                            + (player != null ? player.getBufferedPosition() : -1L));
+                }
+                if (wasSeekBufferingHidden) {
+                    HlsDiagnostics.log("CATCHUP_SEEK_BUFFERING_RESTORED positionMs="
+                            + (player != null ? player.getCurrentPosition() : -1L));
+                }
             }
             lastPlaybackState = state;
             HlsDiagnostics.log("PLAYER_STATE state=" + state
