@@ -1671,6 +1671,8 @@ public class PlayerActivity extends Activity {
 
         long durationMs = player.getDuration();
         long bufferedPositionMs = player.getBufferedPosition();
+        // A manifest refresh alone is not enough: wait until the new segment has
+        // actually extended the buffered media beyond the edge where playback paused.
         long requiredPositionMs = catchupEdgeEndPositionMs
                 + CATCHUP_EDGE_RESUME_CONFIRMATION_MS;
         if (durationMs == C.TIME_UNSET || durationMs < requiredPositionMs
