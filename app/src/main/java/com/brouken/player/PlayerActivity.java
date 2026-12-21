@@ -2401,12 +2401,19 @@ public class PlayerActivity extends Activity {
     }
 
     private void updateLoading(final boolean enableLoading) {
-        if (enableLoading) {
+        // Once catch-up playback has produced a picture, keep that picture visible
+        // during automatic HLS recovery instead of covering it with the loading UI.
+        final boolean preserveCatchupFrame = enableLoading
+                && catchupHlsPlayback && catchupHasPlayed;
+        if (enableLoading && !preserveCatchupFrame) {
             exoPlayPause.setVisibility(View.GONE);
             loadingProgressBar.setVisibility(View.VISIBLE);
         } else {
             loadingProgressBar.setVisibility(View.GONE);
             exoPlayPause.setVisibility(View.VISIBLE);
+            if (preserveCatchupFrame) {
+                HlsDiagnostics.log("CATCHUP_RECOVERY_LAST_FRAME_VISIBLE");
+            }
             if (focusPlay) {
                 focusPlay = false;
                 exoPlayPause.requestFocus();
