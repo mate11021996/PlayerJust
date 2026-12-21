@@ -136,13 +136,18 @@ public class PlayerActivity extends Activity {
     // Accumulate rapid +/-10-second key presses into one exact seek.
     private static final long KEY_SEEK_DEBOUNCE_MS = 180L;
     private long pendingKeySeekPosition = C.TIME_UNSET;
+    private int pendingKeySeekPressCount;
     private final Runnable applyPendingKeySeek = () -> {
         final long target = pendingKeySeekPosition;
+        final int mergedKeyPresses = pendingKeySeekPressCount;
         pendingKeySeekPosition = C.TIME_UNSET;
+        pendingKeySeekPressCount = 0;
         if (player != null && target != C.TIME_UNSET) {
             long before = player.getCurrentPosition();
             HlsDiagnostics.log("SEEK_APPLIED targetMs=" + target + " beforeMs=" + before
-                    + " deltaMs=" + (target - before) + " parameters=EXACT");
+                    + " deltaMs=" + (target - before) + " parameters=EXACT"
+                    + " mergedKeyPresses=" + mergedKeyPresses
+                    + " debounceMs=" + KEY_SEEK_DEBOUNCE_MS);
             if (catchupSeekLoadControl != null) {
                 catchupSeekLoadControl.onSeekRequested(target);
             }
@@ -896,6 +901,7 @@ public class PlayerActivity extends Activity {
                     }
                     // Keep the existing 10-second step; combine rapid presses before seeking.
                     long seekTo = Math.max(0L, pos - 10_000L);
+                    pendingKeySeekPressCount++;
                     HlsDiagnostics.log("SEEK_QUEUED direction=BACK targetMs=" + seekTo
                             + " currentMs=" + player.getCurrentPosition());
                     pendingKeySeekPosition = seekTo;
@@ -920,6 +926,7 @@ public class PlayerActivity extends Activity {
                     }
                     // Keep the existing 10-second step; combine rapid presses before seeking.
                     long seekTo = pos + 10_000L;
+                    pendingKeySeekPressCount++;
                     long seekMax = player.getDuration();
                     if (seekMax != C.TIME_UNSET && seekTo > seekMax)
                         seekTo = seekMax;
