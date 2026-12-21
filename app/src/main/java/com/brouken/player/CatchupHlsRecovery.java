@@ -825,43 +825,69 @@ final class CatchupHlsRecovery {
             String body = new String(bytes, StandardCharsets.UTF_8);
             if (!body.contains("#EXTINF:")) return bytes;
 
+            // Detect the cadence from the segment durations actually advertised by
+            // this playlist. Do not apply a global 10-second interval: a playlist
+            // whose segments are 60 seconds long must remain a 60-second HLS source.
             java.util.regex.Matcher segmentMatcher = java.util.regex.Pattern
                     .compile("(?m)^#EXTINF:([0-9]+(?:\\.[0-9]+)?)")
                     .matcher(body);
+            double minSegmentSeconds = Double.MAX_VALUE;
             double maxSegmentSeconds = 0d;
+            double totalSegmentSeconds = 0d;
+            int segmentCount = 0;
             while (segmentMatcher.find()) {
                 try {
-                    maxSegmentSeconds = Math.max(maxSegmentSeconds,
-                            Double.parseDouble(segmentMatcher.group(1)));
+                    double duration = Double.parseDouble(segmentMatcher.group(1));
+                    if (duration <= 0d || Double.isNaN(duration) || Double.isInfinite(duration)) {
+                        continue;
+                    }
+                    minSegmentSeconds = Math.min(minSegmentSeconds, duration);
+                    maxSegmentSeconds = Math.max(maxSegmentSeconds, duration);
+                    totalSegmentSeconds += duration;
+                    segmentCount++;
                 } catch (NumberFormatException ignored) {
-                    // Ignore a malformed duration; other valid segment durations still count.
+                    // Ignore malformed EXTINF values; valid segments still determine the cadence.
                 }
             }
-            if (maxSegmentSeconds <= 0d) return bytes;
+            if (segmentCount == 0 || maxSegmentSeconds <= 0d) return bytes;
 
-            long requiredTargetDuration = Math.max(1L, (long) Math.ceil(maxSegmentSeconds));
+            // HLS TARGETDURATION is an integer ceiling of the longest EXTINF value.
+            // This preserves the source's real segment cadence while correcting portals
+            // that advertise an unnecessarily large TARGETDURATION.
+            long detectedTargetDuration = Math.max(1L, (long) Math.ceil(maxSegmentSeconds));
             java.util.regex.Matcher targetMatcher = java.util.regex.Pattern
                     .compile("(?m)^#EXT-X-TARGETDURATION:(\\d+)[ \\t]*$")
                     .matcher(body);
+            long advertisedTargetDuration = -1L;
             if (targetMatcher.find()) {
-                long oldTargetDuration;
                 try {
-                    oldTargetDuration = Long.parseLong(targetMatcher.group(1));
+                    advertisedTargetDuration = Long.parseLong(targetMatcher.group(1));
                 } catch (NumberFormatException ignored) {
-                    oldTargetDuration = requiredTargetDuration;
+                    advertisedTargetDuration = -1L;
                 }
-                if (oldTargetDuration == requiredTargetDuration) return bytes;
-                body = targetMatcher.replaceFirst("#EXT-X-TARGETDURATION:" + requiredTargetDuration);
+            }
+
+            long appliedTargetDuration = detectedTargetDuration;
+            HlsDiagnostics.log("CATCHUP_CADENCE_DETECTED segments=" + segmentCount
+                    + " minExtinfSeconds=" + minSegmentSeconds
+                    + " maxExtinfSeconds=" + maxSegmentSeconds
+                    + " averageExtinfSeconds=" + (totalSegmentSeconds / segmentCount)
+                    + " advertisedTargetDuration=" + advertisedTargetDuration
+                    + " appliedTargetDuration=" + appliedTargetDuration);
+
+            if (advertisedTargetDuration == appliedTargetDuration) return bytes;
+            if (targetMatcher.reset().find()) {
+                body = targetMatcher.replaceFirst("#EXT-X-TARGETDURATION:" + appliedTargetDuration);
             } else {
-                int firstLineEnd = body.indexOf('\n');
+                int firstLineEnd = body.indexOf('\\n');
                 if (firstLineEnd < 0) return bytes;
                 body = body.substring(0, firstLineEnd + 1)
-                        + "#EXT-X-TARGETDURATION:" + requiredTargetDuration + "\n"
+                        + "#EXT-X-TARGETDURATION:" + appliedTargetDuration + "\\n"
                         + body.substring(firstLineEnd + 1);
             }
 
             Log.i(TAG, "Normalized Catch-up EXT-X-TARGETDURATION to "
-                    + requiredTargetDuration + "s from actual longest segment "
+                    + appliedTargetDuration + "s from actual longest segment "
                     + maxSegmentSeconds + "s");
             return body.getBytes(StandardCharsets.UTF_8);
         }
