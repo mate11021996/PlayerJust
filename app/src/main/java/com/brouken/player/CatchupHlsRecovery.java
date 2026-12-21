@@ -89,6 +89,7 @@ final class CatchupHlsRecovery {
                 : null;
 
         controller.setSeekCacheDataSourceFactory(seekCacheFactory);
+        controller.setSeekState(seekState);
         if (seekState != null && seekCacheFactory != null) {
             seekState.setSeekListener(controller::onSeekRequested);
         }
@@ -239,6 +240,7 @@ final class CatchupHlsRecovery {
     }
 
     private static void closeQuietly(DataSource source) {
+        if (source == null) return;
         try {
             source.close();
         } catch (IOException ignored) {
@@ -293,6 +295,7 @@ final class CatchupHlsRecovery {
             return thread;
         });
         private volatile DataSource.Factory seekCacheDataSourceFactory;
+        private volatile SeekAwareLoadControl seekState;
         private volatile DataSource activeSeekPrefetchSource;
         private volatile Future<?> activeSeekPrefetchTask;
 
@@ -481,7 +484,8 @@ final class CatchupHlsRecovery {
                             comma >= 0 ? comma : line.length()).trim();
                     try {
                         double seconds = Double.parseDouble(durationText);
-                        if (Double.isFinite(seconds) && seconds > 0.0 && seconds <= 86_400.0) {
+                        if (!Double.isNaN(seconds) && !Double.isInfinite(seconds)
+                                && seconds > 0.0 && seconds <= 86_400.0) {
                             pendingDurationMs = Math.max(1L, Math.round(seconds * 1000.0));
                         } else {
                             completeTimelineIndex = false;
@@ -534,6 +538,10 @@ final class CatchupHlsRecovery {
 
         void setSeekCacheDataSourceFactory(DataSource.Factory factory) {
             seekCacheDataSourceFactory = factory;
+        }
+
+        void setSeekState(SeekAwareLoadControl state) {
+            seekState = state;
         }
 
         void onSeekRequested(long targetPositionMs, long requestSeekGeneration) {
@@ -597,7 +605,7 @@ final class CatchupHlsRecovery {
             Future<?> task = seekPrefetchExecutor.submit(() -> {
                 DataSource source = new SegmentRetryDataSource(
                         cacheFactory.createDataSource(), this, C.DATA_TYPE_MEDIA,
-                        null, requestSeekGeneration);
+                        seekState, requestSeekGeneration);
                 // The worker is generation-bound: it may never turn an old queued seek
                 // into a download for a newer target.
                 try {
