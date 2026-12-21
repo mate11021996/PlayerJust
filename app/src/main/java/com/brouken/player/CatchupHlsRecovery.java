@@ -704,6 +704,12 @@ final class CatchupHlsRecovery {
             return sequence != null && activeSeekPrefetchSequence == sequence;
         }
 
+        synchronized boolean isActiveSeekPrefetchSegment(Long sequence, Uri uri) {
+            return sequence != null && uri != null
+                    && activeSeekPrefetchSequence == sequence
+                    && uri.equals(activeSeekPrefetchUri);
+        }
+
         private void cancelActiveSeekPrefetch(long nextSequence, Uri nextUri) {
             activeSeekPrefetchSequence = nextSequence;
             activeSeekPrefetchUri = nextUri;
@@ -1376,6 +1382,7 @@ final class CatchupHlsRecovery {
         private final long expectedSeekGeneration;
         private final boolean preserveForSameTargetSegment;
         private Long requestSequence;
+        private Uri originalRequestUri;
         private long requestSeekGeneration;
         private long requestStartedAtRealtimeMs;
         private long targetPositionMs = C.TIME_UNSET;
@@ -1415,7 +1422,7 @@ final class CatchupHlsRecovery {
                 return true;
             }
             return preserveForSameTargetSegment
-                    && controller.isActiveSeekPrefetchSequence(requestSequence);
+                    && controller.isActiveSeekPrefetchSegment(requestSequence, originalRequestUri);
         }
 
         private boolean wasSupersededBySeek() {
@@ -1423,7 +1430,7 @@ final class CatchupHlsRecovery {
                 return false;
             }
             return !preserveForSameTargetSegment
-                    || !controller.isActiveSeekPrefetchSequence(requestSequence);
+                    || !controller.isActiveSeekPrefetchSegment(requestSequence, originalRequestUri);
         }
 
         private void throwIfSuperseded() throws InterruptedIOException {
@@ -1465,10 +1472,11 @@ final class CatchupHlsRecovery {
             if (seekState != null && expectedSeekGeneration != C.TIME_UNSET
                     && expectedSeekGeneration != seekState.getSeekGeneration()
                     && (!preserveForSameTargetSegment
-                        || !controller.isActiveSeekPrefetchSequence(requestedSequence))) {
+                        || !controller.isActiveSeekPrefetchSegment(requestedSequence, dataSpec.uri))) {
                 throw new InterruptedIOException("HLS seek prefetch superseded before open");
             }
             requestSequence = requestedSequence;
+            originalRequestUri = dataSpec.uri;
             segmentBaseSpec = dataSpec;
             requestSeekGeneration = expectedSeekGeneration != C.TIME_UNSET
                     ? expectedSeekGeneration
