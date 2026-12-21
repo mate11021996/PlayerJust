@@ -952,6 +952,8 @@ final class CatchupHlsRecovery {
                     + " seekGeneration=" + requestSeekGeneration
                     + " seekTargetPositionMs=" + targetPositionMs
                     + " seekElapsedMs=" + seekElapsedMs);
+            // Media3's HLS chunk source selects the media segment for the seek target.
+            // Observe and prioritize its recovery path here rather than issuing a duplicate prefetch.
             if (seekState != null && targetPositionMs != C.TIME_UNSET
                     && seekElapsedMs != C.TIME_UNSET && seekElapsedMs <= 10_000L
                     && dataType == C.DATA_TYPE_MEDIA) {
