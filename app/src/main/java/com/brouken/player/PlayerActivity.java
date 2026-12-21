@@ -1054,6 +1054,21 @@ public class PlayerActivity extends Activity {
             return true;
         }
 
+        // Handle the dedicated remote rewind/fast-forward keys before child controls.
+        // This keeps their +/-10-second seek behavior active even while the timeline/controller is visible.
+        final int mediaKeyCode = event.getKeyCode();
+        if ((mediaKeyCode == KeyEvent.KEYCODE_MEDIA_REWIND
+                || mediaKeyCode == KeyEvent.KEYCODE_MEDIA_FAST_FORWARD)
+                && player != null && haveMedia) {
+            if (event.getAction() == KeyEvent.ACTION_DOWN) {
+                return onKeyDown(mediaKeyCode, event);
+            } else if (event.getAction() == KeyEvent.ACTION_UP) {
+                onKeyUp(mediaKeyCode, event);
+                return true;
+            }
+            return true;
+        }
+
         if (isTvBox && !controllerVisibleFully) {
             if (event.getAction() == KeyEvent.ACTION_DOWN) {
                 onKeyDown(event.getKeyCode(), event);
