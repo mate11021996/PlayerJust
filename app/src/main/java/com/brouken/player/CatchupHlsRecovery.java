@@ -42,6 +42,11 @@ import java.lang.reflect.Proxy;
  */
 final class CatchupHlsRecovery {
     private static final String TAG = "CatchupHlsRecovery";
+
+    interface CatchupEdgeListener {
+        boolean isWaitingAtEdge();
+        void onPlaylistAdvanced(long previousLastSequence, long newLastSequence);
+    }
     // Keep the retry window shorter than the old 4.2-second sequence.
     // The live playlist is refreshed independently by Media3's tracker.
     private static final long[] RETRY_DELAYS_MS = {150, 300, 600, 1000};
@@ -51,8 +56,9 @@ final class CatchupHlsRecovery {
             GrowingHlsDataSource.Factory growingDataSourceFactory,
             boolean enable404Recovery,
             boolean enableBackgroundPlaylistRefresh,
-            SeekAwareLoadControl seekState) {
-        RecoveryController controller = new RecoveryController(enableBackgroundPlaylistRefresh);
+            SeekAwareLoadControl seekState,
+            CatchupEdgeListener edgeListener) {
+        RecoveryController controller = new RecoveryController(enableBackgroundPlaylistRefresh, edgeListener);
         controller.setPlaylistDataSourceFactory(growingDataSourceFactory);
 
         HlsDataSourceFactory hlsDataSourceFactory = dataType -> {
@@ -224,6 +230,9 @@ final class CatchupHlsRecovery {
         private static final long BACKGROUND_REFRESH_INITIAL_DELAY_MS = 1500L;
 
         private final boolean enableBackgroundPlaylistRefresh;
+        private final CatchupEdgeListener edgeListener;
+        private final java.util.concurrent.atomic.AtomicBoolean edgeRefreshInFlight =
+                new java.util.concurrent.atomic.AtomicBoolean(false);
         private volatile BackgroundPlaylistRefreshRunnable backgroundRefreshRunnable;
         private volatile HlsPlaylistTracker tracker;
         private volatile Handler trackerHandler;
@@ -258,8 +267,9 @@ final class CatchupHlsRecovery {
 
         private long playlistVersion;
 
-        RecoveryController(boolean enableBackgroundPlaylistRefresh) {
+        RecoveryController(boolean enableBackgroundPlaylistRefresh, CatchupEdgeListener edgeListener) {
             this.enableBackgroundPlaylistRefresh = enableBackgroundPlaylistRefresh;
+            this.edgeListener = edgeListener;
         }
 
         private void startBackgroundPlaylistRefresh() {
@@ -296,6 +306,21 @@ final class CatchupHlsRecovery {
                 // Use the original URI registered by Media3, not the redirect target.
                 // Media3 ignores this call while the same playlist request is in flight.
                 currentTracker.refreshPlaylist(requestUri);
+                // Media3 may stop advancing its buffered position while playback is
+                // deliberately held at the playlist edge. Poll the portal playlist
+                // independently until a later media sequence is actually published.
+                if (edgeListener != null && edgeListener.isWaitingAtEdge()
+                        && edgeRefreshInFlight.compareAndSet(false, true)) {
+                    Thread refreshThread = new Thread(() -> {
+                        try {
+                            fetchPlaylistDirectly(requestUri);
+                        } finally {
+                            edgeRefreshInFlight.set(false);
+                        }
+                    }, "CatchupEdgePlaylistRefresh");
+                    refreshThread.setDaemon(true);
+                    refreshThread.start();
+                }
             } catch (RuntimeException error) {
                 Log.w(TAG, "Background catch-up playlist refresh failed for "
                         + safeUri(requestUri), error);
@@ -407,6 +432,10 @@ final class CatchupHlsRecovery {
             }
 
             String key = playlistSnapshotKey(uri);
+            PlaylistSnapshot previousSnapshot = playlistSnapshots.get(key);
+            long previousLastSequence = lastSequence(previousSnapshot == null
+                    ? null : previousSnapshot.segmentsBySequence);
+            long newLastSequence = lastSequence(segments);
             playlistVersion++;
             PlaylistSnapshot snapshot = new PlaylistSnapshot(playlistVersion, segments);
             playlistSnapshots.put(key, snapshot);
@@ -416,9 +445,25 @@ final class CatchupHlsRecovery {
             notifyAll();
             HlsDiagnostics.log("PLAYLIST_PARSED uri=" + safeUri(uri) + " mediaSequence=" + mediaSequence
                     + " segments=" + segments.size() + " version=" + playlistVersion
+                    + " lastSequence=" + newLastSequence
                     + " targetDuration=" + tagValue(body, "#EXT-X-TARGETDURATION:")
                     + " endList=" + body.contains("#EXT-X-ENDLIST"));
+            if (previousLastSequence != Long.MIN_VALUE
+                    && newLastSequence > previousLastSequence && edgeListener != null) {
+                HlsDiagnostics.log("PLAYLIST_EDGE_ADVANCED previousLastSequence="
+                        + previousLastSequence + " newLastSequence=" + newLastSequence);
+                edgeListener.onPlaylistAdvanced(previousLastSequence, newLastSequence);
+            }
             startBackgroundPlaylistRefresh();
+        }
+
+        private static long lastSequence(Map<Long, Uri> segments) {
+            if (segments == null || segments.isEmpty()) return Long.MIN_VALUE;
+            long last = Long.MIN_VALUE;
+            for (Long sequence : segments.keySet()) {
+                if (sequence != null && sequence > last) last = sequence;
+            }
+            return last;
         }
 
         synchronized Long findSequenceForSegment(Uri segmentUri) {
