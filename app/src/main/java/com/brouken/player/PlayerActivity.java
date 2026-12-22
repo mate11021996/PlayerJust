@@ -138,6 +138,7 @@ public class PlayerActivity extends Activity {
     private long liveStreamRecoveryGeneration;
     private long liveHlsSmartRecoveryGeneration;
     private Runnable liveHlsSmartRecoveryRunnable;
+    private Runnable liveStreamRecoveryWatchdogRunnable;
 
     private SeekAwareLoadControl getActiveHlsSeekLoadControl() {
         return catchupSeekLoadControl != null
@@ -1257,6 +1258,10 @@ public class PlayerActivity extends Activity {
             playerView.removeCallbacks(liveHlsSmartRecoveryRunnable);
         }
         liveHlsSmartRecoveryRunnable = null;
+        if (playerView != null && liveStreamRecoveryWatchdogRunnable != null) {
+            playerView.removeCallbacks(liveStreamRecoveryWatchdogRunnable);
+        }
+        liveStreamRecoveryWatchdogRunnable = null;
         catchupEdgeFrameHeld = false;
         lastPlaybackState = Player.STATE_IDLE;
         if (playerView != null) {
@@ -1785,13 +1790,9 @@ public class PlayerActivity extends Activity {
                 catchupHasPlayed = true;
             }
             if (isPlaying && isLikelyLiveStream()) {
+                // isPlaying can become true briefly even when the media position
+                // is frozen. Recovery is confirmed only by the progress watchdog.
                 liveStreamHasPlayed = true;
-                if (liveStreamRecoveryPending) {
-                    liveStreamRecoveryPending = false;
-                    liveStreamRecoveryAttemptStarted = false;
-                    liveStreamRecoveryAttempts = 0L;
-                    HlsDiagnostics.log("LIVE_STREAM_RECOVERY_SUCCEEDED");
-                }
             }
             SeekAwareLoadControl activeSeekLoadControl = getActiveHlsSeekLoadControl();
             if (isPlaying && activeSeekLoadControl != null) {
@@ -2255,34 +2256,13 @@ public class PlayerActivity extends Activity {
                 player.prepare();
                 player.setPlayWhenReady(shouldResume);
 
-                // Media3 can remain in BUFFERING while repeatedly retrying an
-                // unavailable HLS segment without surfacing a fatal PlayerError.
-                // Give this fresh live session time to connect, then retry with
-                // the existing capped backoff if playback still has not resumed.
-                playerView.postDelayed(() -> {
-                    if (recoveryGeneration != liveStreamRecoveryGeneration
-                            || player == null || playerView == null
-                            || !liveStreamRecoveryPending || !liveStreamRecoveryAttemptStarted
-                            || isFinishing() || isDestroyed()) {
-                        return;
-                    }
-                    if (!player.getPlayWhenReady()) {
-                        liveStreamRecoveryPending = false;
-                        liveStreamRecoveryAttemptStarted = false;
-                        HlsDiagnostics.log("LIVE_STREAM_RECOVERY_WATCHDOG_CANCELLED reason=user_paused");
-                        return;
-                    }
-                    if (player.isPlaying()) {
-                        return;
-                    }
-                    HlsDiagnostics.log("LIVE_STREAM_RECOVERY_WATCHDOG_RETRY attempt="
-                            + liveStreamRecoveryAttempts
-                            + " playbackState=" + player.getPlaybackState()
-                            + " positionMs=" + player.getCurrentPosition());
+                if (!shouldResume) {
                     liveStreamRecoveryPending = false;
                     liveStreamRecoveryAttemptStarted = false;
-                    recoverLiveStream();
-                }, 25_000L);
+                    HlsDiagnostics.log("LIVE_STREAM_RECOVERY_WATCHDOG_CANCELLED reason=user_paused");
+                    return;
+                }
+                startLiveStreamRecoveryProgressWatchdog(recoveryGeneration);
             } catch (Exception error) {
                 HlsDiagnostics.log("LIVE_STREAM_RECOVERY_FAILED "
                         + error.getClass().getSimpleName());
@@ -2291,6 +2271,113 @@ public class PlayerActivity extends Activity {
             }
         }, delayMs);
         return true;
+    }
+
+    /**
+     * Confirms a live reconnect from actual playback-position movement, not the
+     * isPlaying flag alone. Some HLS sources briefly report isPlaying=true while
+     * the media position is still frozen at an unavailable segment.
+     */
+    private void startLiveStreamRecoveryProgressWatchdog(final long recoveryGeneration) {
+        if (player == null || playerView == null) return;
+
+        final long startedAtMs = android.os.SystemClock.elapsedRealtime();
+        final long[] lastProgressAtMs = {startedAtMs};
+        final long[] lastPositionMs = {Math.max(0L, player.getCurrentPosition())};
+        final long[] stableProgressStartedAtMs = {C.TIME_UNSET};
+        final long startupGraceMs = 25_000L;
+        final long stallThresholdMs = 6_000L;
+        final long requiredStableProgressMs = 3_000L;
+
+        Runnable watchdog = new Runnable() {
+            @Override
+            public void run() {
+                if (recoveryGeneration != liveStreamRecoveryGeneration
+                        || liveStreamRecoveryWatchdogRunnable != this
+                        || player == null || playerView == null
+                        || isFinishing() || isDestroyed()
+                        || !liveStreamRecoveryPending || !liveStreamRecoveryAttemptStarted) {
+                    if (liveStreamRecoveryWatchdogRunnable == this) {
+                        liveStreamRecoveryWatchdogRunnable = null;
+                    }
+                    return;
+                }
+
+                if (!player.getPlayWhenReady()) {
+                    liveStreamRecoveryPending = false;
+                    liveStreamRecoveryAttemptStarted = false;
+                    liveStreamRecoveryWatchdogRunnable = null;
+                    HlsDiagnostics.log("LIVE_STREAM_RECOVERY_WATCHDOG_CANCELLED reason=user_paused");
+                    return;
+                }
+
+                final long nowMs = android.os.SystemClock.elapsedRealtime();
+                final long positionMs = Math.max(0L, player.getCurrentPosition());
+                final boolean isPlaying = player.isPlaying();
+
+                if (positionMs > lastPositionMs[0]) {
+                    lastPositionMs[0] = positionMs;
+                    if (isPlaying) {
+                        lastProgressAtMs[0] = nowMs;
+                        if (stableProgressStartedAtMs[0] == C.TIME_UNSET) {
+                            stableProgressStartedAtMs[0] = nowMs;
+                        }
+                    } else {
+                        stableProgressStartedAtMs[0] = C.TIME_UNSET;
+                    }
+                } else if (positionMs < lastPositionMs[0]) {
+                    // A sliding live window can rebase the displayed position.
+                    // Rebaseline without treating that jump as playback progress.
+                    lastPositionMs[0] = positionMs;
+                    stableProgressStartedAtMs[0] = C.TIME_UNSET;
+                } else if (!isPlaying) {
+                    stableProgressStartedAtMs[0] = C.TIME_UNSET;
+                }
+
+                if (isPlaying && stableProgressStartedAtMs[0] != C.TIME_UNSET
+                        && nowMs - stableProgressStartedAtMs[0] >= requiredStableProgressMs) {
+                    liveStreamRecoveryPending = false;
+                    liveStreamRecoveryAttemptStarted = false;
+                    liveStreamRecoveryAttempts = 0L;
+                    liveStreamRecoveryWatchdogRunnable = null;
+                    HlsDiagnostics.log("LIVE_STREAM_RECOVERY_SUCCEEDED"
+                            + " verifiedPositionProgressMs="
+                            + (nowMs - stableProgressStartedAtMs[0])
+                            + " positionMs=" + positionMs);
+                    return;
+                }
+
+                final long noProgressMs = nowMs - lastProgressAtMs[0];
+                final boolean startupTimedOut = nowMs - startedAtMs >= startupGraceMs
+                        && noProgressMs >= stallThresholdMs;
+                final boolean playbackStalled = stableProgressStartedAtMs[0] != C.TIME_UNSET
+                        && noProgressMs >= stallThresholdMs;
+                if (startupTimedOut || playbackStalled) {
+                    HlsDiagnostics.log("LIVE_STREAM_RECOVERY_WATCHDOG_RETRY"
+                            + " attempt=" + liveStreamRecoveryAttempts
+                            + " reason=" + (playbackStalled ? "position_stalled" : "startup_no_progress")
+                            + " playbackState=" + player.getPlaybackState()
+                            + " isPlaying=" + isPlaying
+                            + " positionMs=" + positionMs
+                            + " noProgressMs=" + noProgressMs);
+                    liveStreamRecoveryPending = false;
+                    liveStreamRecoveryAttemptStarted = false;
+                    liveStreamRecoveryWatchdogRunnable = null;
+                    recoverLiveStream();
+                    return;
+                }
+
+                playerView.postDelayed(this, 1_000L);
+            }
+        };
+
+        liveStreamRecoveryWatchdogRunnable = watchdog;
+        HlsDiagnostics.log("LIVE_STREAM_RECOVERY_PROGRESS_MONITOR_STARTED"
+                + " attempt=" + liveStreamRecoveryAttempts
+                + " startupGraceMs=" + startupGraceMs
+                + " stallThresholdMs=" + stallThresholdMs
+                + " requiredStableProgressMs=" + requiredStableProgressMs);
+        playerView.postDelayed(watchdog, 1_000L);
     }
 
     private void enableRotation() {
