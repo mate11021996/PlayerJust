@@ -133,8 +133,11 @@ public class PlayerActivity extends Activity {
     private LiveStreamDetectionDataSource.State liveStreamDetectionState;
     private boolean liveStreamHasPlayed;
     private boolean liveStreamRecoveryPending;
+    private boolean liveStreamRecoveryAttemptStarted;
     private long liveStreamRecoveryAttempts;
     private long liveStreamRecoveryGeneration;
+    private long liveHlsSmartRecoveryGeneration;
+    private Runnable liveHlsSmartRecoveryRunnable;
 
     private SeekAwareLoadControl getActiveHlsSeekLoadControl() {
         return catchupSeekLoadControl != null
@@ -1246,8 +1249,14 @@ public class PlayerActivity extends Activity {
         liveStreamDetectionState = new LiveStreamDetectionDataSource.State();
         liveStreamHasPlayed = false;
         liveStreamRecoveryPending = false;
+        liveStreamRecoveryAttemptStarted = false;
         liveStreamRecoveryAttempts = 0L;
         liveStreamRecoveryGeneration++;
+        liveHlsSmartRecoveryGeneration++;
+        if (playerView != null && liveHlsSmartRecoveryRunnable != null) {
+            playerView.removeCallbacks(liveHlsSmartRecoveryRunnable);
+        }
+        liveHlsSmartRecoveryRunnable = null;
         catchupEdgeFrameHeld = false;
         lastPlaybackState = Player.STATE_IDLE;
         if (playerView != null) {
@@ -1372,17 +1381,8 @@ public class PlayerActivity extends Activity {
                                         || !isLikelyLiveHlsUrl()) {
                                     return;
                                 }
-                                HlsDiagnostics.log("LIVE_HLS_SMART_RECOVERY_TRIGGER host="
-                                        + serverHost
-                                        + " consecutiveTimeouts=" + consecutiveTimeouts
-                                        + " mediaSequence=" + latestMediaSequence);
-                                if (player != null && player.getPlaybackState() == Player.STATE_READY
-                                        && player.isPlaying()) {
-                                    HlsDiagnostics.log(
-                                            "LIVE_HLS_SMART_RECOVERY_SKIPPED reason=playback_still_active");
-                                    return;
-                                }
-                                recoverLiveStream();
+                                scheduleLiveHlsSmartRecoveryCheck(
+                                        serverHost, consecutiveTimeouts, latestMediaSequence);
                             });
                         } : null;
                 playerBuilder.setMediaSourceFactory(
@@ -1575,6 +1575,12 @@ public class PlayerActivity extends Activity {
     public void releasePlayer(boolean save) {
         liveStreamRecoveryGeneration++;
         liveStreamRecoveryPending = false;
+        liveStreamRecoveryAttemptStarted = false;
+        liveHlsSmartRecoveryGeneration++;
+        if (playerView != null && liveHlsSmartRecoveryRunnable != null) {
+            playerView.removeCallbacks(liveHlsSmartRecoveryRunnable);
+        }
+        liveHlsSmartRecoveryRunnable = null;
         if (save) {
             savePlayer();
         }
@@ -1782,6 +1788,7 @@ public class PlayerActivity extends Activity {
                 liveStreamHasPlayed = true;
                 if (liveStreamRecoveryPending) {
                     liveStreamRecoveryPending = false;
+                    liveStreamRecoveryAttemptStarted = false;
                     liveStreamRecoveryAttempts = 0L;
                     HlsDiagnostics.log("LIVE_STREAM_RECOVERY_SUCCEEDED");
                 }
@@ -2019,8 +2026,15 @@ public class PlayerActivity extends Activity {
                     if (isLikelyCatchupUrl() && recoverCatchupPlayback()) {
                         return;
                     }
-                    if (isLikelyLiveStream() && recoverLiveStream()) {
-                        return;
+                    if (isLikelyLiveStream()) {
+                        // A source error after a scheduled reopen means that reopen
+                        // did not recover the channel. Allow the next bounded attempt.
+                        if (liveStreamRecoveryPending && liveStreamRecoveryAttemptStarted) {
+                            HlsDiagnostics.log("LIVE_STREAM_RECOVERY_ATTEMPT_FAILED");
+                            liveStreamRecoveryPending = false;
+                            liveStreamRecoveryAttemptStarted = false;
+                        }
+                        if (recoverLiveStream()) return;
                     }
                     releasePlayer(false);
                     return;
@@ -2080,6 +2094,105 @@ public class PlayerActivity extends Activity {
     }
 
     /**
+     * Waits for real playback progress after the segment server is identified as
+     * unreachable. This avoids tearing down a stream that is still consuming
+     * buffered media, while also ensuring a later stall is not ignored.
+     */
+    private void scheduleLiveHlsSmartRecoveryCheck(String serverHost,
+                                                   int consecutiveTimeouts,
+                                                   long latestMediaSequence) {
+        if (player == null || playerView == null || isFinishing() || isDestroyed()
+                || isLikelyCatchupUrl() || !isLikelyLiveHlsUrl()) {
+            return;
+        }
+        if (!player.getPlayWhenReady()) {
+            HlsDiagnostics.log("LIVE_HLS_SMART_RECOVERY_SKIPPED reason=user_paused"
+                    + " host=" + serverHost);
+            return;
+        }
+        if (liveHlsSmartRecoveryRunnable != null) {
+            HlsDiagnostics.log("LIVE_HLS_SMART_RECOVERY_MONITOR_ALREADY_ACTIVE");
+            return;
+        }
+
+        final long generation = ++liveHlsSmartRecoveryGeneration;
+        final long startedAtMs = android.os.SystemClock.elapsedRealtime();
+        final long[] lastProgressAtMs = {startedAtMs};
+        final long[] lastPositionMs = {Math.max(0L, player.getCurrentPosition())};
+        final long maximumMonitorDurationMs = 45_000L;
+        final long stallThresholdMs = 3_000L;
+
+        Runnable monitor = new Runnable() {
+            @Override
+            public void run() {
+                if (generation != liveHlsSmartRecoveryGeneration
+                        || player == null || playerView == null
+                        || isFinishing() || isDestroyed()
+                        || isLikelyCatchupUrl() || !isLikelyLiveHlsUrl()) {
+                    if (liveHlsSmartRecoveryRunnable == this) {
+                        liveHlsSmartRecoveryRunnable = null;
+                    }
+                    return;
+                }
+
+                if (!player.getPlayWhenReady()) {
+                    HlsDiagnostics.log("LIVE_HLS_SMART_RECOVERY_SKIPPED reason=user_paused"
+                            + " host=" + serverHost);
+                    liveHlsSmartRecoveryRunnable = null;
+                    return;
+                }
+
+                final long nowMs = android.os.SystemClock.elapsedRealtime();
+                final long positionMs = Math.max(0L, player.getCurrentPosition());
+                final boolean isPlaying = player.isPlaying();
+                final int playbackState = player.getPlaybackState();
+
+                if (isPlaying && positionMs > lastPositionMs[0]) {
+                    lastPositionMs[0] = positionMs;
+                    lastProgressAtMs[0] = nowMs;
+                }
+
+                final long noProgressMs = nowMs - lastProgressAtMs[0];
+                final boolean stalled = noProgressMs >= stallThresholdMs;
+                final boolean monitorExpired = nowMs - startedAtMs >= maximumMonitorDurationMs;
+
+                if (stalled) {
+                    HlsDiagnostics.log("LIVE_HLS_SMART_RECOVERY_STALL_CONFIRMED host="
+                            + serverHost
+                            + " consecutiveTimeouts=" + consecutiveTimeouts
+                            + " mediaSequence=" + latestMediaSequence
+                            + " playbackState=" + playbackState
+                            + " isPlaying=" + isPlaying
+                            + " positionMs=" + positionMs
+                            + " noProgressMs=" + noProgressMs);
+                    liveHlsSmartRecoveryRunnable = null;
+                    recoverLiveStream();
+                    return;
+                }
+
+                if (monitorExpired) {
+                    HlsDiagnostics.log("LIVE_HLS_SMART_RECOVERY_MONITOR_ENDED"
+                            + " reason=playback_kept_progressing"
+                            + " host=" + serverHost
+                            + " positionMs=" + positionMs);
+                    liveHlsSmartRecoveryRunnable = null;
+                    return;
+                }
+
+                playerView.postDelayed(this, 1_000L);
+            }
+        };
+
+        liveHlsSmartRecoveryRunnable = monitor;
+        HlsDiagnostics.log("LIVE_HLS_SMART_RECOVERY_MONITOR_STARTED host=" + serverHost
+                + " consecutiveTimeouts=" + consecutiveTimeouts
+                + " mediaSequence=" + latestMediaSequence
+                + " stallThresholdMs=" + stallThresholdMs
+                + " waitForActualStall=true");
+        playerView.postDelayed(monitor, 1_000L);
+    }
+
+    /**
      * Reopens a generic live channel after a fatal source error or a clean-ended
      * unbounded MPEG-TS response. Unlike catch-up, it deliberately starts a new
      * live session at the provider's current live edge instead of seeking to an
@@ -2107,6 +2220,7 @@ public class PlayerActivity extends Activity {
                 4_000L);
         final long recoveryGeneration = ++liveStreamRecoveryGeneration;
         liveStreamRecoveryPending = true;
+        liveStreamRecoveryAttemptStarted = false;
         HlsDiagnostics.log("LIVE_STREAM_RECOVERY_SCHEDULED attempt=" + liveStreamRecoveryAttempts
                 + " delayMs=" + delayMs
                 + " transport=auto-detected"
@@ -2123,6 +2237,9 @@ public class PlayerActivity extends Activity {
                 return;
             }
             try {
+                liveStreamRecoveryAttemptStarted = true;
+                HlsDiagnostics.log("LIVE_STREAM_RECOVERY_ATTEMPT_STARTED attempt="
+                        + liveStreamRecoveryAttempts);
                 // Starting a fresh MediaItem resets the progressive extractor and
                 // establishes a new HTTP connection. For HLS Media3 chooses the
                 // current live position; for MPEG-TS the provider opens a new stream.
