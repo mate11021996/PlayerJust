@@ -1633,10 +1633,6 @@ public class PlayerActivity extends Activity {
 
     /**
      * Keep live-only tuning away from catch-up and ordinary VOD HLS.
-     * Recognize common Xtream live.php /live/ URLs and Stalker ITV streams.
-     */
-    /**
-     * Keep live-only tuning away from catch-up and ordinary VOD HLS.
      * Recognize Xtream live.php /live/ HLS URLs and Stalker ITV streams.
      */
     private boolean isLikelyLiveHlsUrl() {
@@ -1654,7 +1650,7 @@ public class PlayerActivity extends Activity {
                 || path.endsWith(".m3u8")
                 || "m3u8".equalsIgnoreCase(uri.getQueryParameter("extension"))
                 || "m3u8".equalsIgnoreCase(uri.getQueryParameter("output"));
-        boolean stalkerItv = "itv".equalsIgnoreCase(type)
+        boolean stalkerItv = ("itv".equalsIgnoreCase(type) && isLikelyStalkerHlsUrl())
                 || (path.contains("stalker_portal")
                     && ("create_link".equalsIgnoreCase(action)
                         || uri.getQueryParameter("mac") != null
