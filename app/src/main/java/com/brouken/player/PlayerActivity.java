@@ -76,6 +76,7 @@ import androidx.media3.common.TrackSelectionOverride;
 import androidx.media3.common.TrackSelectionParameters;
 import androidx.media3.common.Tracks;
 import androidx.media3.common.Timeline;
+import androidx.media3.datasource.DataSource;
 import androidx.media3.datasource.DefaultHttpDataSource;
 import androidx.media3.exoplayer.DefaultLoadControl;
 import androidx.media3.exoplayer.DefaultRenderersFactory;
@@ -1360,7 +1361,8 @@ public class PlayerActivity extends Activity {
                 // Segment recovery remains available to every network HLS stream.
                 // Catch-up keeps its existing playlist normalization and 3.5s refresh.
                 // Recognized live HLS gets a separate, cadence-aware background refresh.
-                // VOD HLS and MPEG-TS do not get the new live-only behavior.
+                // The live refresher validates the manifest and stops for VOD HLS.
+                // MPEG-TS is handled separately by live stream reconnect recovery.
                 playerBuilder.setMediaSourceFactory(
                         CatchupHlsRecovery.createFactory(
                                 growingDataSourceFactory, true, catchupHlsSource,
@@ -1722,12 +1724,15 @@ public class PlayerActivity extends Activity {
                 && !path.endsWith(".m3u8");
     }
 
+    private boolean isLikelyLiveMpegTsStream() {
+        return isLikelyLiveTransportStreamUrl()
+                || (liveStreamDetectionState != null
+                    && liveStreamDetectionState.isLiveMpegTs());
+    }
+
     private boolean isLikelyLiveStream() {
         return !isLikelyCatchupUrl()
-                && (isLikelyLiveHlsUrl()
-                    || isLikelyLiveTransportStreamUrl()
-                    || (liveStreamDetectionState != null
-                        && liveStreamDetectionState.isLiveMpegTs()));
+                && (isLikelyLiveHlsUrl() || isLikelyLiveMpegTsStream());
     }
 
     private class PlayerListener implements Player.Listener {
@@ -1967,7 +1972,7 @@ public class PlayerActivity extends Activity {
                 }
             } else if (state == Player.STATE_ENDED) {
                 if (player != null && player.getPlayWhenReady() && liveStreamHasPlayed
-                        && isLikelyLiveTransportStreamUrl()
+                        && isLikelyLiveMpegTsStream()
                         && (player.getDuration() == C.TIME_UNSET
                             || !player.isCurrentMediaItemSeekable())
                         && recoverLiveStream()) {
