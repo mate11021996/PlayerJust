@@ -313,7 +313,7 @@ final class CatchupHlsRecovery {
                 // Media3 ignores this call while the same playlist request is in flight.
                 currentTracker.refreshPlaylist(requestUri);
             } catch (RuntimeException error) {
-                Log.w(TAG, "Background catch-up playlist refresh failed for "
+                Log.w(TAG, "Background HLS playlist refresh failed for "
                         + safeUri(requestUri), error);
             }
         }
@@ -792,8 +792,8 @@ final class CatchupHlsRecovery {
                                         + contentType(upstream.getResponseHeaders()) + ")");
                     }
 
-                    // Read-only analysis of the original catch-up manifest. The same bytes
-                    // continue through the existing normalization and Media3 pipeline.
+                    // Read-only analysis of the validated catch-up/live manifest.
+                    // Only catch-up manifests are normalized before Media3 receives them.
                     if (normalizeTargetDuration || analyzeLivePlaylist) {
                         // Read-only segment-duration analysis for catch-up and recognized
                         // live HLS. Only catch-up manifests are ever normalized below.
