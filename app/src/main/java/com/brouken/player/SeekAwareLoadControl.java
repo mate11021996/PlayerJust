@@ -21,23 +21,31 @@ final class SeekAwareLoadControl extends DefaultLoadControl {
     static final long SEEK_BUFFER_MS = 1_000L;
     private static final long SEEK_OVERRIDE_WINDOW_MS = 10_000L;
 
+    private final long seekBufferMs;
     private volatile long seekOverrideUntilRealtimeMs = C.TIME_UNSET;
     private final AtomicLong seekGeneration = new AtomicLong();
     private volatile long latestSeekTargetPositionMs = C.TIME_UNSET;
     private volatile long latestSeekStartedAtRealtimeMs = C.TIME_UNSET;
     private volatile long readyLoggedGeneration = -1L;
 
+    // Keep the original constructor and exact catch-up values unchanged.
     SeekAwareLoadControl() {
+        this(75_000L, 150_000L, SEEK_BUFFER_MS);
+    }
+
+    // Live HLS uses a separate, smaller buffer reserve from catch-up.
+    SeekAwareLoadControl(long minBufferMs, long maxBufferMs, long seekBufferMs) {
         super(
                 new DefaultAllocator(true, C.DEFAULT_BUFFER_SEGMENT_SIZE),
-                75_000,
-                150_000,
+                minBufferMs,
+                maxBufferMs,
                 4_000,
                 8_000,
                 C.LENGTH_UNSET,
                 false,
                 0,
                 false);
+        this.seekBufferMs = Math.max(1_000L, seekBufferMs);
     }
 
     void onSeekRequested(long targetPositionMs) {
@@ -103,7 +111,7 @@ final class SeekAwareLoadControl extends DefaultLoadControl {
         if (parameters.playWhenReady && isSeekOverrideActive()) {
             long bufferedPlayoutUs = Util.getPlayoutDurationForMediaDuration(
                     parameters.bufferedDurationUs, parameters.playbackSpeed);
-            long requiredBufferUs = SEEK_BUFFER_MS * 1_000L;
+            long requiredBufferUs = seekBufferMs * 1_000L;
             if (parameters.targetLiveOffsetUs != C.TIME_UNSET) {
                 requiredBufferUs = Math.min(requiredBufferUs, parameters.targetLiveOffsetUs / 2);
             }
