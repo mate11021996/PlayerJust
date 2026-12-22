@@ -11,11 +11,11 @@ import androidx.media3.exoplayer.upstream.DefaultAllocator;
 import java.util.concurrent.atomic.AtomicLong;
 
 /**
- * Catch-up HLS buffer policy that resumes sooner after a seek while allowing
- * Media3's normal HLS loader to refill a larger forward buffer.
+ * Seek-aware HLS buffer policy used with separate settings for catch-up and live.
+ * Media3's normal HLS loader continues to choose and load the target segment.
  *
- * The temporary seek override does not change ordinary startup or rebuffer
- * thresholds and is never installed for VOD or non-catch-up sources.
+ * The temporary seek override does not change the 4s startup or 8s rebuffer
+ * thresholds. This load control is not installed for VOD or non-HLS sources.
  */
 final class SeekAwareLoadControl extends DefaultLoadControl {
     static final long SEEK_BUFFER_MS = 1_000L;
