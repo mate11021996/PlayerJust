@@ -292,6 +292,10 @@ final class CatchupHlsRecovery {
         private final LiveHlsRecoveryListener liveHlsRecoveryListener;
         private volatile long liveBackgroundRefreshIntervalMs = 5_000L;
         private volatile boolean liveHlsManifestConfirmed;
+        // During a Live HLS outage, poll the original portal more frequently so
+        // it can issue a renewed segment URL/token. Return to normal cadence after
+        // a complete media segment is received.
+        private volatile boolean liveTokenRefreshMode;
         private long liveSegmentTimeoutWindowStartedMs = C.TIME_UNSET;
         private long liveSegmentTimeoutLastFailureMs = C.TIME_UNSET;
         private long liveSegmentTimeoutBaselineSequence = C.TIME_UNSET;
@@ -350,6 +354,9 @@ final class CatchupHlsRecovery {
         private long getBackgroundPlaylistRefreshIntervalMs() {
             // Preserve the proven catch-up cadence exactly. Live HLS adapts its
             // additional poll to the manifest's real segment cadence.
+            if (enableLiveBackgroundPlaylistRefresh && liveTokenRefreshMode) {
+                return 2_000L;
+            }
             return enableBackgroundPlaylistRefresh
                     ? BACKGROUND_REFRESH_INTERVAL_MS : liveBackgroundRefreshIntervalMs;
         }
@@ -387,6 +394,9 @@ final class CatchupHlsRecovery {
             if (currentTracker == null || requestUri == null) return;
             try {
                 HlsDiagnostics.log("TRACKER_REFRESH_ATTEMPT uri=" + safeUri(requestUri));
+                if (enableLiveBackgroundPlaylistRefresh && liveTokenRefreshMode) {
+                    HlsDiagnostics.log("LIVE_HLS_PORTAL_TOKEN_REFRESH_POLL originalPortal=true intervalMs=2000");
+                }
                 // Use the original URI registered by Media3, not the redirect target.
                 // Media3 ignores this call while the same playlist request is in flight.
                 currentTracker.refreshPlaylist(requestUri);
@@ -482,6 +492,20 @@ final class CatchupHlsRecovery {
             return Math.max(3_500L, Math.min(15_000L, halfSegmentMs));
         }
 
+        private static boolean hasRotatingTokenChange(Uri oldUri, Uri newUri) {
+            if (oldUri == null || newUri == null) return false;
+            String[] tokenKeys = {"lvtoken", "token", "access_token", "auth",
+                    "signature", "sig", "expires", "exp", "jwt", "session"};
+            for (String tokenKey : tokenKeys) {
+                List<String> oldValues = oldUri.getQueryParameters(tokenKey);
+                List<String> newValues = newUri.getQueryParameters(tokenKey);
+                if (!oldValues.equals(newValues) && (!oldValues.isEmpty() || !newValues.isEmpty())) {
+                    return true;
+                }
+            }
+            return false;
+        }
+
         synchronized void onPlaylistLoaded(Uri requestUri, Uri uri, byte[] bytes) {
             if (uri == null || bytes == null || bytes.length == 0) return;
             String body = new String(bytes, StandardCharsets.UTF_8);
@@ -533,6 +557,34 @@ final class CatchupHlsRecovery {
             }
 
             String key = playlistSnapshotKey(uri);
+            PlaylistSnapshot previousSnapshot = playlistSnapshots.get(key);
+            int replacedSegmentUrls = 0;
+            int rotatedTokenUrls = 0;
+            if (previousSnapshot != null && enableLiveBackgroundPlaylistRefresh) {
+                for (Map.Entry<Long, Uri> entry : segments.entrySet()) {
+                    Uri oldSegmentUri = previousSnapshot.segmentsBySequence.get(entry.getKey());
+                    Uri newSegmentUri = entry.getValue();
+                    if (oldSegmentUri != null && !oldSegmentUri.equals(newSegmentUri)) {
+                        replacedSegmentUrls++;
+                        if (hasRotatingTokenChange(oldSegmentUri, newSegmentUri)) {
+                            rotatedTokenUrls++;
+                        }
+                    }
+                }
+            }
+            if (replacedSegmentUrls > 0 && enableLiveBackgroundPlaylistRefresh) {
+                // Keep only the newest live manifest snapshot. Old segment URLs
+                // (including URLs carrying an expired token) must not be selected
+                // by subsequent recovery attempts.
+                playlistSnapshots.clear();
+                if (rotatedTokenUrls > 0) {
+                    HlsDiagnostics.log("LIVE_HLS_TOKEN_ROTATED tokenValuesChanged="
+                            + rotatedTokenUrls + " oldTokenDiscarded=true");
+                } else {
+                    HlsDiagnostics.log("LIVE_HLS_SEGMENT_URLS_UPDATED changed="
+                            + replacedSegmentUrls + " oldUrlsDiscarded=true");
+                }
+            }
             playlistVersion++;
             PlaylistSnapshot snapshot = new PlaylistSnapshot(
                     playlistVersion, mediaSequence,
@@ -600,11 +652,14 @@ final class CatchupHlsRecovery {
                         ? latestLiveSegmentResponseUri : segmentUri);
             final String serverHost = connectionTimeoutHost(error, hostFallbackUri);
             final boolean shouldNotify;
+            final boolean tokenRefreshModeStarted;
             final int failureCount;
             final long mediaSequence;
             final boolean playlistFresh;
             final boolean playlistAdvanced;
             synchronized (this) {
+                tokenRefreshModeStarted = !liveTokenRefreshMode;
+                liveTokenRefreshMode = true;
                 PlaylistSnapshot snapshot = latestSnapshotFor(playlistUri);
                 if (snapshot == null) return;
                 mediaSequence = snapshot.mediaSequence;
@@ -644,6 +699,12 @@ final class CatchupHlsRecovery {
                 if (shouldNotify) liveSegmentTimeoutReported = true;
             }
 
+            if (tokenRefreshModeStarted) {
+                HlsDiagnostics.log("LIVE_HLS_TOKEN_REFRESH_MODE_STARTED intervalMs=2000"
+                        + " portalRequest=original");
+                startBackgroundPlaylistRefresh();
+            }
+
             if (shouldNotify) {
                 HlsDiagnostics.log("LIVE_HLS_SEGMENT_SERVER_UNREACHABLE host=" + serverHost
                         + " consecutiveFailures=" + failureCount
@@ -668,6 +729,12 @@ final class CatchupHlsRecovery {
             if (!enableLiveBackgroundPlaylistRefresh) return;
             if (responseUri != null && responseUri.getHost() != null) {
                 latestLiveSegmentResponseUri = responseUri;
+            }
+            // A complete segment proves that the current token/route can deliver
+            // media again. Stop accelerated portal polling and discard the outage state.
+            if (liveTokenRefreshMode) {
+                liveTokenRefreshMode = false;
+                HlsDiagnostics.log("LIVE_HLS_TOKEN_REFRESH_MODE_STOPPED reason=segment_completed");
             }
             // An open TCP connection is not proof that the complete media segment
             // reached the player. Clear failures only after a complete segment read.

@@ -2282,8 +2282,10 @@ public class PlayerActivity extends Activity {
         final long[] lastProgressAtMs = {startedAtMs};
         final long[] lastPositionMs = {player.getCurrentPosition()};
         final long[] stableProgressStartedAtMs = {C.TIME_UNSET};
-        final long startupGraceMs = 25_000L;
-        final long stallThresholdMs = 6_000L;
+        // The source is re-opened at the live edge. Do not leave the viewer
+        // waiting 25 seconds before the next retry when the segment host is down.
+        final long startupGraceMs = 12_000L;
+        final long stallThresholdMs = 5_000L;
         final long requiredStableProgressMs = 3_000L;
 
         Runnable watchdog = new Runnable() {
