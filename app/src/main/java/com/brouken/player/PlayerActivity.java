@@ -1314,12 +1314,12 @@ public class PlayerActivity extends Activity {
                 boolean catchupHlsSource = isLikelyCatchupUrl();
                 catchupHlsPlayback = catchupHlsSource;
                 playerView.setKeepContentOnPlayerReset(catchupHlsPlayback);
-                playerView.setShowBuffering(catchupHlsPlayback
-                        ? PlayerView.SHOW_BUFFERING_WHEN_PLAYING
-                        : PlayerView.SHOW_BUFFERING_NEVER);
+                // Hide the center buffering spinner for catch-up HLS.
+                // This is a UI-only change: Media3 still buffers and retries normally.
+                playerView.setShowBuffering(PlayerView.SHOW_BUFFERING_NEVER);
                 HlsDiagnostics.log("CATCHUP_FRAME_HOLD_CONFIG enabled=" + catchupHlsPlayback
                         + " keepContentOnReset=" + catchupHlsPlayback
-                        + " bufferingMode=" + (catchupHlsPlayback ? "WHEN_PLAYING" : "NEVER"));
+                        + " bufferingMode=NEVER");
                 if (catchupHlsSource) {
                     // Keep a one-minute forward reserve and allow it to grow to two
                     // minutes. Media3 still downloads through its normal HLS loader;
@@ -1710,7 +1710,6 @@ public class PlayerActivity extends Activity {
             }
             if (catchupHlsPlayback && catchupEdgeFrameHeld && state == Player.STATE_READY) {
                 catchupEdgeFrameHeld = false;
-                playerView.setShowBuffering(PlayerView.SHOW_BUFFERING_WHEN_PLAYING);
                 HlsDiagnostics.log("CATCHUP_EDGE_FRAME_HOLD_END positionMs="
                         + (player != null ? player.getCurrentPosition() : -1L)
                         + " bufferedPositionMs="
