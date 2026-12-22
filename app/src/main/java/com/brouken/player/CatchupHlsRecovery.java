@@ -289,6 +289,7 @@ final class CatchupHlsRecovery {
 
         private final boolean enableBackgroundPlaylistRefresh;
         private final boolean enableLiveBackgroundPlaylistRefresh;
+        private final boolean enableCatchupOutagePortalRefresh;
         private final LiveHlsRecoveryListener liveHlsRecoveryListener;
         private volatile long liveBackgroundRefreshIntervalMs = 5_000L;
         private volatile boolean liveHlsManifestConfirmed;
@@ -299,6 +300,9 @@ final class CatchupHlsRecovery {
         // A tracker refresh can be ignored while Media3 already has a playlist
         // request in flight. Use a separate loader thread for a real portal GET.
         private boolean livePortalDirectRefreshInFlight;
+        private volatile boolean catchupOutageRefreshActive;
+        private boolean catchupPortalDirectRefreshInFlight;
+        private volatile Runnable catchupOutagePortalRefreshRunnable;
         private long liveSegmentTimeoutWindowStartedMs = C.TIME_UNSET;
         private long liveSegmentTimeoutLastFailureMs = C.TIME_UNSET;
         private long liveSegmentTimeoutBaselineSequence = C.TIME_UNSET;
@@ -351,6 +355,8 @@ final class CatchupHlsRecovery {
                            LiveHlsRecoveryListener liveHlsRecoveryListener) {
             this.enableBackgroundPlaylistRefresh = enableBackgroundPlaylistRefresh;
             this.enableLiveBackgroundPlaylistRefresh = enableLiveBackgroundPlaylistRefresh;
+            this.enableCatchupOutagePortalRefresh =
+                    enableBackgroundPlaylistRefresh && !enableLiveBackgroundPlaylistRefresh;
             this.liveHlsRecoveryListener = liveHlsRecoveryListener;
         }
 
@@ -389,6 +395,76 @@ final class CatchupHlsRecovery {
                 handler.removeCallbacks(runnable);
                 HlsDiagnostics.log("BACKGROUND_REFRESH_STOPPED");
             }
+            stopCatchupOutagePortalRefresh();
+        }
+
+        private void startCatchupOutagePortalRefresh() {
+            Handler handler = trackerHandler;
+            if (!enableCatchupOutagePortalRefresh || handler == null
+                    || activePlaylistRequestUri == null) {
+                return;
+            }
+            synchronized (this) {
+                if (catchupOutageRefreshActive || catchupOutagePortalRefreshRunnable != null) {
+                    return;
+                }
+                catchupOutageRefreshActive = true;
+                Runnable runnable = new Runnable() {
+                    @Override
+                    public void run() {
+                        if (!catchupOutageRefreshActive) return;
+                        refreshCatchupPortalDirectlyAsync();
+                        Handler currentHandler = trackerHandler;
+                        if (catchupOutageRefreshActive && currentHandler != null
+                                && catchupOutagePortalRefreshRunnable == this) {
+                            currentHandler.postDelayed(this, 2_000L);
+                        }
+                    }
+                };
+                catchupOutagePortalRefreshRunnable = runnable;
+                HlsDiagnostics.log("CATCHUP_PORTAL_OUTAGE_REFRESH_STARTED intervalMs=2000"
+                        + " originalPortal=true trigger=segment_transport_failure");
+                handler.post(runnable);
+            }
+        }
+
+        private void stopCatchupOutagePortalRefresh() {
+            catchupOutageRefreshActive = false;
+            Handler handler = trackerHandler;
+            Runnable runnable = catchupOutagePortalRefreshRunnable;
+            catchupOutagePortalRefreshRunnable = null;
+            if (handler != null && runnable != null) {
+                handler.removeCallbacks(runnable);
+            }
+        }
+
+        private void refreshCatchupPortalDirectlyAsync() {
+            if (!enableCatchupOutagePortalRefresh || !catchupOutageRefreshActive) return;
+            synchronized (this) {
+                if (catchupPortalDirectRefreshInFlight) return;
+                catchupPortalDirectRefreshInFlight = true;
+            }
+            Thread refreshThread = new Thread(() -> {
+                Uri playlistUri = activePlaylistUri != null
+                        ? activePlaylistUri : activePlaylistRequestUri;
+                long beforeVersion = getPlaylistVersion(playlistUri);
+                HlsDiagnostics.log("CATCHUP_PORTAL_DIRECT_REFRESH_REQUEST originalPortal=true"
+                        + " previousVersion=" + beforeVersion);
+                try {
+                    fetchPlaylistDirectly(playlistUri);
+                    long afterVersion = getPlaylistVersion(playlistUri);
+                    HlsDiagnostics.log("CATCHUP_PORTAL_DIRECT_REFRESH_RESULT"
+                            + " previousVersion=" + beforeVersion
+                            + " currentVersion=" + afterVersion
+                            + " playlistUpdated=" + (afterVersion > beforeVersion));
+                } finally {
+                    synchronized (RecoveryController.this) {
+                        catchupPortalDirectRefreshInFlight = false;
+                    }
+                }
+            }, "CatchupPortalOutageRefresh");
+            refreshThread.setDaemon(true);
+            refreshThread.start();
         }
 
         private void refreshPlaylistInBackground() {
@@ -599,7 +675,9 @@ final class CatchupHlsRecovery {
             PlaylistSnapshot previousSnapshot = playlistSnapshots.get(key);
             int replacedSegmentUrls = 0;
             int rotatedTokenUrls = 0;
-            if (previousSnapshot != null && enableLiveBackgroundPlaylistRefresh) {
+            boolean discardOldUrlsDuringOutage = enableLiveBackgroundPlaylistRefresh
+                    || (enableCatchupOutagePortalRefresh && catchupOutageRefreshActive);
+            if (previousSnapshot != null && discardOldUrlsDuringOutage) {
                 for (Map.Entry<Long, Uri> entry : segments.entrySet()) {
                     Uri oldSegmentUri = previousSnapshot.segmentsBySequence.get(entry.getKey());
                     Uri newSegmentUri = entry.getValue();
@@ -611,16 +689,16 @@ final class CatchupHlsRecovery {
                     }
                 }
             }
-            if (replacedSegmentUrls > 0 && enableLiveBackgroundPlaylistRefresh) {
-                // Keep only the newest live manifest snapshot. Old segment URLs
-                // (including URLs carrying an expired token) must not be selected
-                // by subsequent recovery attempts.
+            if (replacedSegmentUrls > 0 && discardOldUrlsDuringOutage) {
+                // Keep only the newest manifest snapshot during an outage. Old
+                // segment URLs, including expired-token URLs, must not be reused.
                 playlistSnapshots.clear();
+                String mode = enableCatchupOutagePortalRefresh ? "CATCHUP" : "LIVE_HLS";
                 if (rotatedTokenUrls > 0) {
-                    HlsDiagnostics.log("LIVE_HLS_TOKEN_ROTATED tokenValuesChanged="
+                    HlsDiagnostics.log(mode + "_TOKEN_ROTATED tokenValuesChanged="
                             + rotatedTokenUrls + " oldTokenDiscarded=true");
                 } else {
-                    HlsDiagnostics.log("LIVE_HLS_SEGMENT_URLS_UPDATED changed="
+                    HlsDiagnostics.log(mode + "_SEGMENT_URLS_UPDATED changed="
                             + replacedSegmentUrls + " oldUrlsDiscarded=true");
                 }
             }
@@ -676,6 +754,16 @@ final class CatchupHlsRecovery {
                 if (matching != null) return matching;
             }
             return latestPlaylistSnapshot;
+        }
+
+        void recordCatchupTransportFailure(IOException error, String phase) {
+            if (!enableCatchupOutagePortalRefresh
+                    || (!isExpiredSegment(error) && !isTransient(error))) {
+                return;
+            }
+            HlsDiagnostics.log("CATCHUP_TRANSPORT_INTERRUPTION_CONFIRMED phase=" + phase
+                    + " failure=" + describeHttpFailure(error));
+            startCatchupOutagePortalRefresh();
         }
 
         void recordLiveHlsTransportFailure(Uri playlistUri, Uri segmentUri,
@@ -765,6 +853,10 @@ final class CatchupHlsRecovery {
         }
 
         synchronized void noteLiveHlsSegmentCompleted(Uri segmentUri, Uri responseUri) {
+            if (enableCatchupOutagePortalRefresh && catchupOutageRefreshActive) {
+                stopCatchupOutagePortalRefresh();
+                HlsDiagnostics.log("CATCHUP_PORTAL_OUTAGE_REFRESH_STOPPED reason=segment_completed");
+            }
             if (!enableLiveBackgroundPlaylistRefresh) return;
             if (responseUri != null && responseUri.getHost() != null) {
                 latestLiveSegmentResponseUri = responseUri;
@@ -1388,6 +1480,7 @@ final class CatchupHlsRecovery {
                         // Replacing a segment after bytes have already been passed to the
                         // extractor would splice two different segments together.
                         if (bytesRead > 0L) {
+                            controller.recordCatchupTransportFailure(error, "OPEN_PARTIAL");
                             throw error;
                         }
 
@@ -1458,6 +1551,7 @@ final class CatchupHlsRecovery {
                         HlsDiagnostics.log("SEGMENT_TIMEOUT_REFRESH_NO_REPLACEMENT sequence="
                                 + segmentSequence);
                     }
+                    controller.recordCatchupTransportFailure(error, "OPEN");
                     throw error;
                 }
             }
@@ -1476,6 +1570,7 @@ final class CatchupHlsRecovery {
             }
             long[] retryDelays = retryDelaysForCurrentRequest();
             if (!isTransient(error) || transientRetryIndex >= retryDelays.length) {
+                controller.recordCatchupTransportFailure(error, "READ");
                 throw error;
             }
             long waitMs = retryDelays[transientRetryIndex++];
