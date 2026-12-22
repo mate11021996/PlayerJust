@@ -76,6 +76,7 @@ import androidx.media3.common.TrackSelectionOverride;
 import androidx.media3.common.TrackSelectionParameters;
 import androidx.media3.common.Tracks;
 import androidx.media3.common.Timeline;
+import androidx.media3.datasource.DataSource;
 import androidx.media3.datasource.DefaultHttpDataSource;
 import androidx.media3.exoplayer.DefaultLoadControl;
 import androidx.media3.exoplayer.DefaultRenderersFactory;
@@ -126,6 +127,42 @@ public class PlayerActivity extends Activity {
 
     public CustomPlayerView playerView;
     public static ExoPlayer player;
+    private SeekAwareLoadControl catchupSeekLoadControl;
+    private SeekAwareLoadControl liveStreamSeekLoadControl;
+    private boolean catchupHlsPlayback;
+    private LiveStreamDetectionDataSource.State liveStreamDetectionState;
+    private boolean liveStreamHasPlayed;
+    private boolean liveStreamRecoveryPending;
+    private long liveStreamRecoveryAttempts;
+    private long liveStreamRecoveryGeneration;
+
+    private SeekAwareLoadControl getActiveHlsSeekLoadControl() {
+        return catchupSeekLoadControl != null
+                ? catchupSeekLoadControl : liveStreamSeekLoadControl;
+    }
+    private boolean catchupHasPlayed;
+    private boolean catchupEdgeFrameHeld;
+    private int lastPlaybackState = Player.STATE_IDLE;
+    private static final long CATCHUP_EDGE_BUFFER_AHEAD_MS = 8_000L;
+
+    // Accumulate rapid +/-10-second key presses into one exact seek.
+    private static final long KEY_SEEK_DEBOUNCE_MS = 180L;
+    private long pendingKeySeekPosition = C.TIME_UNSET;
+    private final Runnable applyPendingKeySeek = () -> {
+        final long target = pendingKeySeekPosition;
+        pendingKeySeekPosition = C.TIME_UNSET;
+        if (player != null && target != C.TIME_UNSET) {
+            long before = player.getCurrentPosition();
+            HlsDiagnostics.log("SEEK_APPLIED targetMs=" + target + " beforeMs=" + before
+                    + " deltaMs=" + (target - before) + " parameters=EXACT");
+            SeekAwareLoadControl activeSeekLoadControl = getActiveHlsSeekLoadControl();
+            if (activeSeekLoadControl != null) {
+                activeSeekLoadControl.onSeekRequested(target);
+            }
+            player.setSeekParameters(SeekParameters.EXACT);
+            player.seekTo(target);
+        }
+    };
     private YouTubeOverlay youTubeOverlay;
 
     private Object mPictureInPictureParamsBuilder;
@@ -749,6 +786,8 @@ public class PlayerActivity extends Activity {
             playerView.removeCallbacks(barsHider);
         }
         playerView.setCustomErrorMessage(null);
+        playerView.removeCallbacks(applyPendingKeySeek);
+        pendingKeySeekPosition = C.TIME_UNSET;
         releasePlayer(false);
     }
 
@@ -863,16 +902,18 @@ public class PlayerActivity extends Activity {
                     if (player == null)
                         break;
                     playerView.removeCallbacks(playerView.textClearRunnable);
-                    long pos = player.getCurrentPosition();
+                    long pos = pendingKeySeekPosition != C.TIME_UNSET
+                            ? pendingKeySeekPosition : player.getCurrentPosition();
                     if (playerView.keySeekStart == -1) {
                         playerView.keySeekStart = pos;
                     }
-                    // Each key-down/repeat advances exactly 10 seconds backward.
-                    long seekTo = pos - 10_000;
-                    if (seekTo < 0)
-                        seekTo = 0;
-                    player.setSeekParameters(SeekParameters.EXACT);
-                    player.seekTo(seekTo);
+                    // Keep the existing 10-second step; combine rapid presses before seeking.
+                    long seekTo = Math.max(0L, pos - 10_000L);
+                    HlsDiagnostics.log("SEEK_QUEUED direction=BACK targetMs=" + seekTo
+                            + " currentMs=" + player.getCurrentPosition());
+                    pendingKeySeekPosition = seekTo;
+                    playerView.removeCallbacks(applyPendingKeySeek);
+                    playerView.postDelayed(applyPendingKeySeek, KEY_SEEK_DEBOUNCE_MS);
                     final String message = Utils.formatMilisSign(seekTo - playerView.keySeekStart) + "\n" + Utils.formatMilis(seekTo);
                     playerView.setCustomErrorMessage(message);
                     return true;
@@ -885,17 +926,21 @@ public class PlayerActivity extends Activity {
                     if (player == null)
                         break;
                     playerView.removeCallbacks(playerView.textClearRunnable);
-                    long pos = player.getCurrentPosition();
+                    long pos = pendingKeySeekPosition != C.TIME_UNSET
+                            ? pendingKeySeekPosition : player.getCurrentPosition();
                     if (playerView.keySeekStart == -1) {
                         playerView.keySeekStart = pos;
                     }
-                    // Each key-down/repeat advances exactly 10 seconds forward.
-                    long seekTo = pos + 10_000;
+                    // Keep the existing 10-second step; combine rapid presses before seeking.
+                    long seekTo = pos + 10_000L;
                     long seekMax = player.getDuration();
                     if (seekMax != C.TIME_UNSET && seekTo > seekMax)
                         seekTo = seekMax;
-                    player.setSeekParameters(SeekParameters.EXACT);
-                    player.seekTo(seekTo);
+                    HlsDiagnostics.log("SEEK_QUEUED direction=FORWARD targetMs=" + seekTo
+                            + " currentMs=" + player.getCurrentPosition());
+                    pendingKeySeekPosition = seekTo;
+                    playerView.removeCallbacks(applyPendingKeySeek);
+                    playerView.postDelayed(applyPendingKeySeek, KEY_SEEK_DEBOUNCE_MS);
                     final String message = Utils.formatMilisSign(seekTo - playerView.keySeekStart) + "\n" + Utils.formatMilis(seekTo);
                     playerView.setCustomErrorMessage(message);
                     return true;
@@ -1190,6 +1235,26 @@ public class PlayerActivity extends Activity {
     }
 
     public void initializePlayer() {
+        if (playerView != null) {
+            playerView.removeCallbacks(applyPendingKeySeek);
+        }
+        pendingKeySeekPosition = C.TIME_UNSET;
+        catchupSeekLoadControl = null;
+        liveStreamSeekLoadControl = null;
+        catchupHlsPlayback = false;
+        catchupHasPlayed = false;
+        liveStreamDetectionState = new LiveStreamDetectionDataSource.State();
+        liveStreamHasPlayed = false;
+        liveStreamRecoveryPending = false;
+        liveStreamRecoveryAttempts = 0L;
+        liveStreamRecoveryGeneration++;
+        catchupEdgeFrameHeld = false;
+        lastPlaybackState = Player.STATE_IDLE;
+        if (playerView != null) {
+            // A newly selected item must not inherit the previous item's video frame.
+            playerView.setKeepContentOnPlayerReset(false);
+            playerView.setShowBuffering(PlayerView.SHOW_BUFFERING_NEVER);
+        }
         catchupRecoveryAttempts = 0;
         boolean isNetworkUri = Utils.isSupportedNetworkUri(mPrefs.mediaUri);
         haveMedia = mPrefs.mediaUri != null;
@@ -1262,30 +1327,85 @@ public class PlayerActivity extends Activity {
                             isLikelyCatchupUrl(), isLikelyStalkerHlsUrl());
             String mediaPath = mPrefs.mediaUri.getPath();
             boolean isHlsSource = isLikelyStalkerHlsUrl()
+                    || isLikelyLiveHlsUrl()
                     || MimeTypes.APPLICATION_M3U8.equals(mPrefs.mediaType)
                     || (mediaPath != null && mediaPath.toLowerCase(Locale.ROOT).endsWith(".m3u8"));
             if (isHlsSource) {
                 boolean catchupHlsSource = isLikelyCatchupUrl();
+                boolean liveHlsSource = !catchupHlsSource && isLikelyLiveHlsUrl();
+                catchupHlsPlayback = catchupHlsSource;
+                playerView.setKeepContentOnPlayerReset(catchupHlsPlayback);
+                // Hide the center buffering spinner for catch-up HLS.
+                // This is a UI-only change: Media3 still buffers and retries normally.
+                playerView.setShowBuffering(PlayerView.SHOW_BUFFERING_NEVER);
+                HlsDiagnostics.log("CATCHUP_FRAME_HOLD_CONFIG enabled=" + catchupHlsPlayback
+                        + " keepContentOnReset=" + catchupHlsPlayback
+                        + " bufferingMode=NEVER");
                 if (catchupHlsSource) {
-                    // Keep a one-minute forward reserve and allow it to grow to two
-                    // minutes. Media3 still downloads through its normal HLS loader;
-                    // there is no duplicate prefetch connection to the IPTV server.
-                    DefaultLoadControl catchupLoadControl = new DefaultLoadControl.Builder()
-                            .setBufferDurationsMs(60_000, 120_000, 4_000, 8_000)
-                            .build();
-                    playerBuilder.setLoadControl(catchupLoadControl);
+                    // Keep the proven catch-up reserve and seek-start threshold unchanged.
+                    catchupSeekLoadControl = new SeekAwareLoadControl();
+                    playerBuilder.setLoadControl(catchupSeekLoadControl);
+                } else if (liveHlsSource) {
+                    // Live HLS gets its own moderate reserve. Startup and rebuffer
+                    // thresholds remain 4s/8s; only a post-seek start can use 2s.
+                    // This is separate from the larger catch-up buffer and its 1s seek.
+                    liveStreamSeekLoadControl = new SeekAwareLoadControl(
+                            20_000, 30_000, 2_000L);
+                    playerBuilder.setLoadControl(liveStreamSeekLoadControl);
+                    HlsDiagnostics.log("LIVE_HLS_CONFIG enabled=true minBufferMs=20000"
+                            + " maxBufferMs=30000 startupBufferMs=4000"
+                            + " rebufferMs=8000 seekBufferMs=2000"
+                            + " backgroundPlaylistRefresh=true");
                 }
 
-                // Keep HLS segment recovery below Media3's source/player layer for all
-                // network HLS streams. Catch-up HLS additionally refreshes its playlist
-                // proactively in the background. MPEG-TS and other non-HLS sources are
-                // untouched.
+                // Segment recovery remains available to every network HLS stream.
+                // Catch-up keeps its existing playlist normalization and 3.5s refresh.
+                // Recognized live HLS gets a separate, cadence-aware background refresh.
+                // The live refresher validates the manifest and stops for VOD HLS.
+                // MPEG-TS is handled separately by live stream reconnect recovery.
+                CatchupHlsRecovery.LiveHlsRecoveryListener liveHlsRecoveryListener =
+                        liveHlsSource ? (serverHost, consecutiveTimeouts, latestMediaSequence) -> {
+                            CustomPlayerView targetPlayerView = playerView;
+                            if (targetPlayerView == null) return;
+                            targetPlayerView.post(() -> {
+                                if (isFinishing() || isDestroyed() || isLikelyCatchupUrl()
+                                        || !isLikelyLiveHlsUrl()) {
+                                    return;
+                                }
+                                HlsDiagnostics.log("LIVE_HLS_SMART_RECOVERY_TRIGGER host="
+                                        + serverHost
+                                        + " consecutiveTimeouts=" + consecutiveTimeouts
+                                        + " mediaSequence=" + latestMediaSequence);
+                                if (player != null && player.getPlaybackState() == Player.STATE_READY
+                                        && player.isPlaying()) {
+                                    HlsDiagnostics.log(
+                                            "LIVE_HLS_SMART_RECOVERY_SKIPPED reason=playback_still_active");
+                                    return;
+                                }
+                                recoverLiveStream();
+                            });
+                        } : null;
                 playerBuilder.setMediaSourceFactory(
                         CatchupHlsRecovery.createFactory(
-                                growingDataSourceFactory, true, catchupHlsSource));
+                                growingDataSourceFactory, true, catchupHlsSource,
+                                liveHlsSource, getActiveHlsSeekLoadControl(),
+                                liveHlsRecoveryListener));
             } else {
+                boolean liveTransportStreamSource = isLikelyLiveTransportStreamUrl();
+                if (liveTransportStreamSource) {
+                    liveStreamSeekLoadControl = new SeekAwareLoadControl(
+                            20_000, 30_000, 2_000L);
+                    playerBuilder.setLoadControl(liveStreamSeekLoadControl);
+                    HlsDiagnostics.log("LIVE_MPEGTS_CONFIG enabled=true"
+                            + " minBufferMs=20000 maxBufferMs=30000"
+                            + " startupBufferMs=4000 rebufferMs=8000"
+                            + " seekBufferMs=2000");
+                }
+                DataSource.Factory liveDetectionDataSourceFactory =
+                        new LiveStreamDetectionDataSource.Factory(
+                                growingDataSourceFactory, liveStreamDetectionState);
                 playerBuilder.setMediaSourceFactory(new DefaultMediaSourceFactory(
-                        growingDataSourceFactory, extractorsFactory));
+                        liveDetectionDataSourceFactory, extractorsFactory));
             }
         }
 
@@ -1453,6 +1573,8 @@ public class PlayerActivity extends Activity {
     }
 
     public void releasePlayer(boolean save) {
+        liveStreamRecoveryGeneration++;
+        liveStreamRecoveryPending = false;
         if (save) {
             savePlayer();
         }
@@ -1559,6 +1681,83 @@ public class PlayerActivity extends Activity {
                 || url.contains("real_id=");
     }
 
+    /**
+     * Identify non-catch-up HLS streams independently of the IPTV provider.
+     * A normal M3U channel entry may point directly to any .m3u8 URL.
+     * Known VOD paths are excluded; the actual playlist is checked for VOD/ENDLIST
+     * before the additional background refresher remains active.
+     */
+    private boolean isLikelyLiveHlsUrl() {
+        if (mPrefs == null || mPrefs.mediaUri == null
+                || !Utils.isSupportedNetworkUri(mPrefs.mediaUri)
+                || isLikelyCatchupUrl()) {
+            return false;
+        }
+
+        Uri uri = mPrefs.mediaUri;
+        String path = uri.getPath() == null ? "" : uri.getPath().toLowerCase(Locale.ROOT);
+        String type = uri.getQueryParameter("type");
+        String action = uri.getQueryParameter("action");
+        boolean knownVodPath = path.contains("/movie/") || path.contains("/movies/")
+                || path.contains("/vod/") || path.contains("/series/")
+                || path.contains("/recording/") || path.contains("/recordings/");
+        if (knownVodPath) return false;
+
+        boolean hlsIndicator = MimeTypes.APPLICATION_M3U8.equals(mPrefs.mediaType)
+                || path.endsWith(".m3u8")
+                || "m3u8".equalsIgnoreCase(uri.getQueryParameter("extension"))
+                || "m3u8".equalsIgnoreCase(uri.getQueryParameter("output"));
+        boolean stalkerItv = "itv".equalsIgnoreCase(type) && isLikelyStalkerHlsUrl()
+                || (path.contains("stalker_portal")
+                    && ("create_link".equalsIgnoreCase(action)
+                        || uri.getQueryParameter("mac") != null
+                        || uri.getQueryParameter("stb") != null));
+        return hlsIndicator || stalkerItv;
+    }
+
+    /**
+     * Recognize common live MPEG-TS URLs from ordinary M3U playlists as well as
+     * Xtream/Stalker URLs. Extensionless streams are detected from HTTP headers
+     * by LiveStreamDetectionDataSource once the first response is opened.
+     */
+    private boolean isLikelyLiveTransportStreamUrl() {
+        if (mPrefs == null || mPrefs.mediaUri == null
+                || !Utils.isSupportedNetworkUri(mPrefs.mediaUri)
+                || isLikelyCatchupUrl()) {
+            return false;
+        }
+
+        Uri uri = mPrefs.mediaUri;
+        String path = uri.getPath() == null ? "" : uri.getPath().toLowerCase(Locale.ROOT);
+        boolean knownVodPath = path.contains("/movie/") || path.contains("/movies/")
+                || path.contains("/vod/") || path.contains("/series/")
+                || path.contains("/recording/") || path.contains("/recordings/");
+        if (knownVodPath) return false;
+
+        String type = uri.getQueryParameter("type");
+        String action = uri.getQueryParameter("action");
+        boolean mpegTsExtension = path.endsWith(".ts") || path.endsWith(".m2ts")
+                || path.endsWith(".mts") || path.endsWith(".mpegts");
+        boolean livePath = path.contains("/live/") || path.endsWith("/live.php");
+        boolean stalkerLive = path.contains("stalker_portal")
+                && ("itv".equalsIgnoreCase(type) || "create_link".equalsIgnoreCase(action)
+                    || uri.getQueryParameter("mac") != null
+                    || uri.getQueryParameter("stb") != null);
+        return (mpegTsExtension || livePath || stalkerLive)
+                && !path.endsWith(".m3u8");
+    }
+
+    private boolean isLikelyLiveMpegTsStream() {
+        return isLikelyLiveTransportStreamUrl()
+                || (liveStreamDetectionState != null
+                    && liveStreamDetectionState.isLiveMpegTs());
+    }
+
+    private boolean isLikelyLiveStream() {
+        return !isLikelyCatchupUrl()
+                && (isLikelyLiveHlsUrl() || isLikelyLiveMpegTsStream());
+    }
+
     private class PlayerListener implements Player.Listener {
         @Override
         public void onAudioSessionIdChanged(int audioSessionId) {
@@ -1576,6 +1775,22 @@ public class PlayerActivity extends Activity {
         @Override
         public void onIsPlayingChanged(boolean isPlaying) {
             playerView.setKeepScreenOn(isPlaying);
+            if (isPlaying && catchupHlsPlayback) {
+                catchupHasPlayed = true;
+            }
+            if (isPlaying && isLikelyLiveStream()) {
+                liveStreamHasPlayed = true;
+                if (liveStreamRecoveryPending) {
+                    liveStreamRecoveryPending = false;
+                    liveStreamRecoveryAttempts = 0L;
+                    HlsDiagnostics.log("LIVE_STREAM_RECOVERY_SUCCEEDED");
+                }
+            }
+            SeekAwareLoadControl activeSeekLoadControl = getActiveHlsSeekLoadControl();
+            if (isPlaying && activeSeekLoadControl != null) {
+                activeSeekLoadControl.onPlaybackStarted(
+                        player != null ? player.getCurrentPosition() : C.TIME_UNSET);
+            }
 
             if (Utils.isPiPSupported(PlayerActivity.this)) {
                 if (isPlaying) {
@@ -1606,10 +1821,19 @@ public class PlayerActivity extends Activity {
 
         @Override
         public void onTimelineChanged(Timeline timeline, int reason) {
-            HlsDiagnostics.log("TIMELINE_CHANGED reason=" + reason
-                    + " windows=" + timeline.getWindowCount()
-                    + " positionMs=" + (player != null ? player.getCurrentPosition() : -1)
-                    + " durationMs=" + (player != null ? player.getDuration() : -1));
+            if (timeline.getWindowCount() > 0) {
+                Timeline.Window window = timeline.getWindow(0, new Timeline.Window());
+                HlsDiagnostics.log("TIMELINE_CHANGED reason=" + reason
+                        + " windows=" + timeline.getWindowCount()
+                        + " positionMs=" + (player != null ? player.getCurrentPosition() : -1)
+                        + " durationMs=" + (player != null ? player.getDuration() : -1)
+                        + " seekable=" + window.isSeekable
+                        + " dynamic=" + window.isDynamic
+                        + " windowDurationMs=" + window.getDurationMs()
+                        + " defaultPositionMs=" + window.getDefaultPositionMs());
+            } else {
+                HlsDiagnostics.log("TIMELINE_CHANGED reason=" + reason + " windows=0");
+            }
         }
 
         @Override
@@ -1621,6 +1845,41 @@ public class PlayerActivity extends Activity {
         @SuppressLint("SourceLockedOrientationActivity")
         @Override
         public void onPlaybackStateChanged(int state) {
+            final int previousState = lastPlaybackState;
+            if (catchupHlsPlayback && player != null
+                    && state == Player.STATE_BUFFERING
+                    && previousState == Player.STATE_READY
+                    && catchupHasPlayed
+                    && player.getPlayWhenReady()) {
+                long currentPositionMs = player.getCurrentPosition();
+                long bufferedPositionMs = player.getBufferedPosition();
+                long bufferAheadMs = bufferedPositionMs == C.TIME_UNSET
+                        ? C.TIME_UNSET : Math.max(0L, bufferedPositionMs - currentPositionMs);
+                if (bufferAheadMs != C.TIME_UNSET
+                        && bufferAheadMs <= CATCHUP_EDGE_BUFFER_AHEAD_MS) {
+                    catchupEdgeFrameHeld = true;
+                    // Keep the last decoded picture visible while Media3 waits for the
+                    // next appended HLS segment. Do not pause or seek: playWhenReady stays
+                    // true, so Media3 resumes automatically when the playlist advances.
+                    playerView.setShowBuffering(PlayerView.SHOW_BUFFERING_NEVER);
+                    HlsDiagnostics.log("CATCHUP_EDGE_FRAME_HOLD_START positionMs="
+                            + currentPositionMs + " bufferedPositionMs=" + bufferedPositionMs
+                            + " bufferAheadMs=" + bufferAheadMs
+                            + " previousState=" + previousState
+                            + " seekOverrideActive=" + (catchupSeekLoadControl != null
+                                && catchupSeekLoadControl.isSeekOverrideActive())
+                            + " seekGeneration=" + (catchupSeekLoadControl == null
+                                ? -1L : catchupSeekLoadControl.getSeekGeneration()));
+                }
+            }
+            if (catchupHlsPlayback && catchupEdgeFrameHeld && state == Player.STATE_READY) {
+                catchupEdgeFrameHeld = false;
+                HlsDiagnostics.log("CATCHUP_EDGE_FRAME_HOLD_END positionMs="
+                        + (player != null ? player.getCurrentPosition() : -1L)
+                        + " bufferedPositionMs="
+                        + (player != null ? player.getBufferedPosition() : -1L));
+            }
+            lastPlaybackState = state;
             HlsDiagnostics.log("PLAYER_STATE state=" + state
                     + " positionMs=" + (player != null ? player.getCurrentPosition() : -1)
                     + " durationMs=" + (player != null ? player.getDuration() : -1)
@@ -1628,6 +1887,10 @@ public class PlayerActivity extends Activity {
             // Clear the buffering overlay whenever Media3 becomes ready again.
             // This also restores the Play/Pause control after catch-up HLS recovery.
             if (state == Player.STATE_READY) {
+                SeekAwareLoadControl activeSeekLoadControl = getActiveHlsSeekLoadControl();
+                if (activeSeekLoadControl != null && player != null) {
+                    activeSeekLoadControl.onPlaybackReady(player.getCurrentPosition());
+                }
                 updateLoading(false);
             }
 
@@ -1731,6 +1994,13 @@ public class PlayerActivity extends Activity {
                     }
                 }
             } else if (state == Player.STATE_ENDED) {
+                if (player != null && player.getPlayWhenReady() && liveStreamHasPlayed
+                        && isLikelyLiveMpegTsStream()
+                        && (player.getDuration() == C.TIME_UNSET
+                            || !player.isCurrentMediaItemSeekable())
+                        && recoverLiveStream()) {
+                    return;
+                }
                 playbackFinished = true;
                 if (apiAccess) {
                     finish();
@@ -1747,6 +2017,9 @@ public class PlayerActivity extends Activity {
                 final ExoPlaybackException exoPlaybackException = (ExoPlaybackException) error;
                 if (exoPlaybackException.type == ExoPlaybackException.TYPE_SOURCE) {
                     if (isLikelyCatchupUrl() && recoverCatchupPlayback()) {
+                        return;
+                    }
+                    if (isLikelyLiveStream() && recoverLiveStream()) {
                         return;
                     }
                     releasePlayer(false);
@@ -1800,6 +2073,66 @@ public class PlayerActivity extends Activity {
                 e.printStackTrace();
                 // Let the normal player error path decide whether another
                 // catch-up recovery is possible.
+                releasePlayer(false);
+            }
+        }, delayMs);
+        return true;
+    }
+
+    /**
+     * Reopens a generic live channel after a fatal source error or a clean-ended
+     * unbounded MPEG-TS response. Unlike catch-up, it deliberately starts a new
+     * live session at the provider's current live edge instead of seeking to an
+     * old byte/time position. Catch-up recovery remains completely separate.
+     */
+    private boolean recoverLiveStream() {
+        if (player == null || mPrefs == null || mPrefs.mediaUri == null || playerView == null
+                || isLikelyCatchupUrl() || isFinishing() || isDestroyed()) {
+            return false;
+        }
+        // A timeout monitor and Media3 may report the same source failure close
+        // together. Keep only one delayed reopen active for the same incident.
+        if (liveStreamRecoveryPending) {
+            HlsDiagnostics.log("LIVE_STREAM_RECOVERY_ALREADY_PENDING");
+            return true;
+        }
+
+        final boolean shouldResume = player.getPlayWhenReady();
+        final MediaItem retryItem = player.getCurrentMediaItem() != null
+                ? player.getCurrentMediaItem()
+                : MediaItem.fromUri(mPrefs.mediaUri);
+
+        liveStreamRecoveryAttempts++;
+        final long delayMs = Math.min(500L << Math.min(liveStreamRecoveryAttempts - 1L, 3L),
+                4_000L);
+        final long recoveryGeneration = ++liveStreamRecoveryGeneration;
+        liveStreamRecoveryPending = true;
+        HlsDiagnostics.log("LIVE_STREAM_RECOVERY_SCHEDULED attempt=" + liveStreamRecoveryAttempts
+                + " delayMs=" + delayMs
+                + " transport=auto-detected"
+                + " resumeAtLiveEdge=true"
+                + " shouldResume=" + shouldResume);
+        updateLoading(true);
+
+        playerView.postDelayed(() -> {
+            if (recoveryGeneration != liveStreamRecoveryGeneration
+                    || player == null || playerView == null
+                    || isFinishing() || isDestroyed()
+                    || mPrefs == null || mPrefs.mediaUri == null
+                    || isLikelyCatchupUrl()) {
+                return;
+            }
+            try {
+                // Starting a fresh MediaItem resets the progressive extractor and
+                // establishes a new HTTP connection. For HLS Media3 chooses the
+                // current live position; for MPEG-TS the provider opens a new stream.
+                player.setMediaItem(retryItem);
+                player.prepare();
+                player.setPlayWhenReady(shouldResume);
+            } catch (Exception error) {
+                HlsDiagnostics.log("LIVE_STREAM_RECOVERY_FAILED "
+                        + error.getClass().getSimpleName());
+                error.printStackTrace();
                 releasePlayer(false);
             }
         }, delayMs);
@@ -2151,6 +2484,10 @@ public class PlayerActivity extends Activity {
         if (frameRendered) {
             frameRendered = false;
             if (player != null) {
+                SeekAwareLoadControl activeSeekLoadControl = getActiveHlsSeekLoadControl();
+                if (activeSeekLoadControl != null) {
+                    activeSeekLoadControl.onSeekRequested(position);
+                }
                 player.seekTo(position);
             }
         }
@@ -2299,12 +2636,19 @@ public class PlayerActivity extends Activity {
     }
 
     private void updateLoading(final boolean enableLoading) {
-        if (enableLoading) {
+        // Once catch-up playback has produced a picture, keep that picture visible
+        // during automatic HLS recovery instead of covering it with the loading UI.
+        final boolean preserveCatchupFrame = enableLoading
+                && catchupHlsPlayback && catchupHasPlayed;
+        if (enableLoading && !preserveCatchupFrame) {
             exoPlayPause.setVisibility(View.GONE);
             loadingProgressBar.setVisibility(View.VISIBLE);
         } else {
             loadingProgressBar.setVisibility(View.GONE);
             exoPlayPause.setVisibility(View.VISIBLE);
+            if (preserveCatchupFrame) {
+                HlsDiagnostics.log("CATCHUP_RECOVERY_LAST_FRAME_VISIBLE");
+            }
             if (focusPlay) {
                 focusPlay = false;
                 exoPlayPause.requestFocus();
