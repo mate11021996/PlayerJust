@@ -44,8 +44,8 @@ final class HlsDiagnostics {
 
 
     /**
-     * Records the original EXTINF durations from a validated catch-up media playlist.
-     * This is diagnostic-only: it does not rewrite, delay, or otherwise alter the playlist.
+     * Records the original EXTINF durations from a validated catch-up or live HLS
+     * media playlist. This is diagnostic-only: it never rewrites or delays the playlist.
      * Identical playlist snapshots are skipped to keep the exported log compact.
      */
     static void analyzePlaylist(byte[] playlistBytes) {
