@@ -127,7 +127,13 @@ public class PlayerActivity extends Activity {
     public CustomPlayerView playerView;
     public static ExoPlayer player;
     private SeekAwareLoadControl catchupSeekLoadControl;
+    private SeekAwareLoadControl liveHlsSeekLoadControl;
     private boolean catchupHlsPlayback;
+
+    private SeekAwareLoadControl getActiveHlsSeekLoadControl() {
+        return catchupSeekLoadControl != null
+                ? catchupSeekLoadControl : liveHlsSeekLoadControl;
+    }
     private boolean catchupHasPlayed;
     private boolean catchupEdgeFrameHeld;
     private int lastPlaybackState = Player.STATE_IDLE;
@@ -143,8 +149,9 @@ public class PlayerActivity extends Activity {
             long before = player.getCurrentPosition();
             HlsDiagnostics.log("SEEK_APPLIED targetMs=" + target + " beforeMs=" + before
                     + " deltaMs=" + (target - before) + " parameters=EXACT");
-            if (catchupSeekLoadControl != null) {
-                catchupSeekLoadControl.onSeekRequested(target);
+            SeekAwareLoadControl activeSeekLoadControl = getActiveHlsSeekLoadControl();
+            if (activeSeekLoadControl != null) {
+                activeSeekLoadControl.onSeekRequested(target);
             }
             player.setSeekParameters(SeekParameters.EXACT);
             player.seekTo(target);
@@ -1227,6 +1234,7 @@ public class PlayerActivity extends Activity {
         }
         pendingKeySeekPosition = C.TIME_UNSET;
         catchupSeekLoadControl = null;
+        liveHlsSeekLoadControl = null;
         catchupHlsPlayback = false;
         catchupHasPlayed = false;
         catchupEdgeFrameHeld = false;
@@ -1312,6 +1320,7 @@ public class PlayerActivity extends Activity {
                     || (mediaPath != null && mediaPath.toLowerCase(Locale.ROOT).endsWith(".m3u8"));
             if (isHlsSource) {
                 boolean catchupHlsSource = isLikelyCatchupUrl();
+                boolean liveHlsSource = !catchupHlsSource && isLikelyLiveHlsUrl();
                 catchupHlsPlayback = catchupHlsSource;
                 playerView.setKeepContentOnPlayerReset(catchupHlsPlayback);
                 // Hide the center buffering spinner for catch-up HLS.
@@ -1321,21 +1330,30 @@ public class PlayerActivity extends Activity {
                         + " keepContentOnReset=" + catchupHlsPlayback
                         + " bufferingMode=NEVER");
                 if (catchupHlsSource) {
-                    // Keep a one-minute forward reserve and allow it to grow to two
-                    // minutes. Media3 still downloads through its normal HLS loader;
-                    // there is no duplicate prefetch connection to the IPTV server.
+                    // Keep the proven catch-up reserve and seek-start threshold unchanged.
                     catchupSeekLoadControl = new SeekAwareLoadControl();
                     playerBuilder.setLoadControl(catchupSeekLoadControl);
+                } else if (liveHlsSource) {
+                    // Live HLS gets its own moderate reserve. Startup and rebuffer
+                    // thresholds remain 4s/8s; only a post-seek start can use 2s.
+                    // This is separate from the larger catch-up buffer and its 1s seek.
+                    liveHlsSeekLoadControl = new SeekAwareLoadControl(
+                            20_000L, 30_000L, 2_000L);
+                    playerBuilder.setLoadControl(liveHlsSeekLoadControl);
+                    HlsDiagnostics.log("LIVE_HLS_CONFIG enabled=true minBufferMs=20000"
+                            + " maxBufferMs=30000 startupBufferMs=4000"
+                            + " rebufferMs=8000 seekBufferMs=2000"
+                            + " backgroundPlaylistRefresh=true");
                 }
 
-                // Keep HLS segment recovery below Media3's source/player layer for all
-                // network HLS streams. Catch-up HLS additionally refreshes its playlist
-                // proactively in the background. MPEG-TS and other non-HLS sources are
-                // untouched.
+                // Segment recovery remains available to every network HLS stream.
+                // Catch-up keeps its existing playlist normalization and 3.5s refresh.
+                // Recognized live HLS gets a separate, cadence-aware background refresh.
+                // VOD HLS and MPEG-TS do not get the new live-only behavior.
                 playerBuilder.setMediaSourceFactory(
                         CatchupHlsRecovery.createFactory(
                                 growingDataSourceFactory, true, catchupHlsSource,
-                                catchupSeekLoadControl));
+                                liveHlsSource, getActiveHlsSeekLoadControl()));
             } else {
                 playerBuilder.setMediaSourceFactory(new DefaultMediaSourceFactory(
                         growingDataSourceFactory, extractorsFactory));
@@ -1612,6 +1630,48 @@ public class PlayerActivity extends Activity {
                 || url.contains("real_id=");
     }
 
+    /**
+     * Keep live-only tuning away from catch-up and ordinary VOD HLS.
+     * Recognize common Xtream live.php /live/ URLs and Stalker ITV streams.
+     */
+    private boolean isLikelyLiveHlsUrl() {
+        if (mPrefs == null || mPrefs.mediaUri == null
+                || !Utils.isSupportedNetworkUri(mPrefs.mediaUri)
+                || isLikelyCatchupUrl()) {
+            return false;
+        }
+
+        Uri uri = mPrefs.mediaUri;
+        String path = uri.getPath() == null ? "" : uri.getPath().toLowerCase(Locale.ROOT);
+        String type = uri.getQueryParameter("type");
+        String action = uri.getQueryParameter("action");
+
+        if (path.contains("/live/") || path.endsWith("/live.php")
+                || path.endsWith("/play/live.php") || path.endsWith("/live.m3u8")) {
+            return true;
+        }
+
+        // Xtream-compatible HLS live.php endpoints commonly carry stream credentials
+        // and a stream id in the query, whereas timeshift URLs are excluded above.
+        if (uri.getQueryParameter("username") != null
+                && uri.getQueryParameter("password") != null
+                && uri.getQueryParameter("stream") != null) {
+            return true;
+        }
+
+        // Stalker live channels use type=itv / action=create_link or a portal stream URL.
+        if ("itv".equalsIgnoreCase(type)) {
+            return true;
+        }
+        if (path.contains("stalker_portal")
+                && (uri.getQueryParameter("mac") != null
+                    || uri.getQueryParameter("stb") != null
+                    || "create_link".equalsIgnoreCase(action))) {
+            return true;
+        }
+        return false;
+    }
+
     private class PlayerListener implements Player.Listener {
         @Override
         public void onAudioSessionIdChanged(int audioSessionId) {
@@ -1632,8 +1692,9 @@ public class PlayerActivity extends Activity {
             if (isPlaying && catchupHlsPlayback) {
                 catchupHasPlayed = true;
             }
-            if (isPlaying && catchupSeekLoadControl != null) {
-                catchupSeekLoadControl.onPlaybackStarted(
+            SeekAwareLoadControl activeSeekLoadControl = getActiveHlsSeekLoadControl();
+            if (isPlaying && activeSeekLoadControl != null) {
+                activeSeekLoadControl.onPlaybackStarted(
                         player != null ? player.getCurrentPosition() : C.TIME_UNSET);
             }
 
@@ -1666,10 +1727,19 @@ public class PlayerActivity extends Activity {
 
         @Override
         public void onTimelineChanged(Timeline timeline, int reason) {
-            HlsDiagnostics.log("TIMELINE_CHANGED reason=" + reason
-                    + " windows=" + timeline.getWindowCount()
-                    + " positionMs=" + (player != null ? player.getCurrentPosition() : -1)
-                    + " durationMs=" + (player != null ? player.getDuration() : -1));
+            if (timeline.getWindowCount() > 0) {
+                Timeline.Window window = timeline.getWindow(0, new Timeline.Window());
+                HlsDiagnostics.log("TIMELINE_CHANGED reason=" + reason
+                        + " windows=" + timeline.getWindowCount()
+                        + " positionMs=" + (player != null ? player.getCurrentPosition() : -1)
+                        + " durationMs=" + (player != null ? player.getDuration() : -1)
+                        + " seekable=" + window.isSeekable
+                        + " dynamic=" + window.isDynamic
+                        + " windowDurationMs=" + window.durationMs
+                        + " defaultPositionMs=" + window.defaultPositionMs);
+            } else {
+                HlsDiagnostics.log("TIMELINE_CHANGED reason=" + reason + " windows=0");
+            }
         }
 
         @Override
@@ -1723,8 +1793,9 @@ public class PlayerActivity extends Activity {
             // Clear the buffering overlay whenever Media3 becomes ready again.
             // This also restores the Play/Pause control after catch-up HLS recovery.
             if (state == Player.STATE_READY) {
-                if (catchupSeekLoadControl != null && player != null) {
-                    catchupSeekLoadControl.onPlaybackReady(player.getCurrentPosition());
+                SeekAwareLoadControl activeSeekLoadControl = getActiveHlsSeekLoadControl();
+                if (activeSeekLoadControl != null && player != null) {
+                    activeSeekLoadControl.onPlaybackReady(player.getCurrentPosition());
                 }
                 updateLoading(false);
             }
@@ -2249,8 +2320,9 @@ public class PlayerActivity extends Activity {
         if (frameRendered) {
             frameRendered = false;
             if (player != null) {
-                if (catchupSeekLoadControl != null) {
-                    catchupSeekLoadControl.onSeekRequested(position);
+                SeekAwareLoadControl activeSeekLoadControl = getActiveHlsSeekLoadControl();
+                if (activeSeekLoadControl != null) {
+                    activeSeekLoadControl.onSeekRequested(position);
                 }
                 player.seekTo(position);
             }
