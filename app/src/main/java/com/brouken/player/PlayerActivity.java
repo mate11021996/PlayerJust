@@ -148,6 +148,13 @@ public class PlayerActivity extends Activity {
     private boolean catchupEdgeFrameHeld;
     private int lastPlaybackState = Player.STATE_IDLE;
     private static final long CATCHUP_EDGE_BUFFER_AHEAD_MS = 8_000L;
+    private static final long CATCHUP_STALL_CHECK_INTERVAL_MS = 2_000L;
+    private static final long CATCHUP_STALL_TIMEOUT_MS = 12_000L;
+    private long catchupLastProgressPositionMs = C.TIME_UNSET;
+    private long catchupLastProgressRealtimeMs = C.TIME_UNSET;
+    private long catchupRecoveryGeneration;
+    private boolean catchupRecoveryPending;
+    private Runnable catchupStallWatchdogRunnable;
 
     // Accumulate rapid +/-10-second key presses into one exact seek.
     private static final long KEY_SEEK_DEBOUNCE_MS = 180L;
@@ -1239,6 +1246,9 @@ public class PlayerActivity extends Activity {
     }
 
     public void initializePlayer() {
+        stopCatchupStallWatchdog();
+        catchupRecoveryGeneration++;
+        catchupRecoveryPending = false;
         if (playerView != null) {
             playerView.removeCallbacks(applyPendingKeySeek);
         }
@@ -1578,6 +1588,9 @@ public class PlayerActivity extends Activity {
     }
 
     public void releasePlayer(boolean save) {
+        stopCatchupStallWatchdog();
+        catchupRecoveryGeneration++;
+        catchupRecoveryPending = false;
         liveStreamRecoveryGeneration++;
         liveStreamRecoveryPending = false;
         liveStreamRecoveryAttemptStarted = false;
@@ -1769,6 +1782,90 @@ public class PlayerActivity extends Activity {
                 && (isLikelyLiveHlsUrl() || isLikelyLiveMpegTsStream());
     }
 
+    private void resetCatchupStallBaseline(long positionMs) {
+        catchupLastProgressPositionMs = positionMs;
+        catchupLastProgressRealtimeMs = android.os.SystemClock.elapsedRealtime();
+    }
+
+    private void stopCatchupStallWatchdog() {
+        Runnable watchdog = catchupStallWatchdogRunnable;
+        catchupStallWatchdogRunnable = null;
+        if (playerView != null && watchdog != null) {
+            playerView.removeCallbacks(watchdog);
+        }
+        catchupLastProgressPositionMs = C.TIME_UNSET;
+        catchupLastProgressRealtimeMs = C.TIME_UNSET;
+    }
+
+    private void ensureCatchupStallWatchdog() {
+        if (!catchupHlsPlayback || playerView == null || catchupStallWatchdogRunnable != null) {
+            return;
+        }
+        ExoPlayer currentPlayer = player;
+        resetCatchupStallBaseline(currentPlayer == null
+                ? C.TIME_UNSET : currentPlayer.getCurrentPosition());
+
+        Runnable watchdog = new Runnable() {
+            @Override
+            public void run() {
+                if (catchupStallWatchdogRunnable != this) return;
+                ExoPlayer current = player;
+                CustomPlayerView targetView = playerView;
+                if (current == null || targetView == null || isFinishing() || isDestroyed()
+                        || !catchupHlsPlayback) {
+                    stopCatchupStallWatchdog();
+                    return;
+                }
+
+                long now = android.os.SystemClock.elapsedRealtime();
+                long positionMs = current.getCurrentPosition();
+                int state = current.getPlaybackState();
+                boolean seekInProgress = isScrubbing
+                        || (catchupSeekLoadControl != null
+                            && catchupSeekLoadControl.isSeekOverrideActive());
+
+                if (!current.getPlayWhenReady() || !catchupHasPlayed
+                        || state == Player.STATE_ENDED || seekInProgress) {
+                    resetCatchupStallBaseline(positionMs);
+                } else if (catchupLastProgressPositionMs == C.TIME_UNSET
+                        || positionMs != catchupLastProgressPositionMs) {
+                    resetCatchupStallBaseline(positionMs);
+                } else {
+                    long bufferedPositionMs = current.getBufferedPosition();
+                    long bufferAheadMs = bufferedPositionMs == C.TIME_UNSET
+                            ? C.TIME_UNSET : Math.max(0L, bufferedPositionMs - positionMs);
+                    boolean waitingAtGrowingEdge = catchupEdgeFrameHeld
+                            || (state == Player.STATE_BUFFERING
+                                && bufferAheadMs != C.TIME_UNSET
+                                && bufferAheadMs <= CATCHUP_EDGE_BUFFER_AHEAD_MS);
+                    if (waitingAtGrowingEdge) {
+                        // This is the intentional Catch-up edge hold, not a transport stall.
+                        resetCatchupStallBaseline(positionMs);
+                    } else if (!catchupRecoveryPending
+                            && now - catchupLastProgressRealtimeMs >= CATCHUP_STALL_TIMEOUT_MS) {
+                        HlsDiagnostics.log("CATCHUP_STALL_CONFIRMED positionMs=" + positionMs
+                                + " bufferedPositionMs=" + bufferedPositionMs
+                                + " bufferAheadMs=" + bufferAheadMs
+                                + " playbackState=" + state
+                                + " isPlaying=" + current.isPlaying()
+                                + " playWhenReady=" + current.getPlayWhenReady()
+                                + " stalledMs=" + (now - catchupLastProgressRealtimeMs));
+                        resetCatchupStallBaseline(positionMs);
+                        recoverCatchupPlayback("watchdog_stall", positionMs);
+                    }
+                }
+
+                if (catchupStallWatchdogRunnable == this && playerView != null) {
+                    playerView.postDelayed(this, CATCHUP_STALL_CHECK_INTERVAL_MS);
+                }
+            }
+        };
+        catchupStallWatchdogRunnable = watchdog;
+        playerView.postDelayed(watchdog, CATCHUP_STALL_CHECK_INTERVAL_MS);
+        HlsDiagnostics.log("CATCHUP_STALL_WATCHDOG_STARTED checkIntervalMs="
+                + CATCHUP_STALL_CHECK_INTERVAL_MS + " timeoutMs=" + CATCHUP_STALL_TIMEOUT_MS);
+    }
+
     private class PlayerListener implements Player.Listener {
         @Override
         public void onAudioSessionIdChanged(int audioSessionId) {
@@ -1788,6 +1885,7 @@ public class PlayerActivity extends Activity {
             playerView.setKeepScreenOn(isPlaying);
             if (isPlaying && catchupHlsPlayback) {
                 catchupHasPlayed = true;
+                ensureCatchupStallWatchdog();
             }
             if (isPlaying && isLikelyLiveStream()) {
                 // isPlaying can become true briefly even when the media position
@@ -1895,6 +1993,10 @@ public class PlayerActivity extends Activity {
             // Clear the buffering overlay whenever Media3 becomes ready again.
             // This also restores the Play/Pause control after catch-up HLS recovery.
             if (state == Player.STATE_READY) {
+                if (catchupHlsPlayback && player != null) {
+                    resetCatchupStallBaseline(player.getCurrentPosition());
+                    ensureCatchupStallWatchdog();
+                }
                 SeekAwareLoadControl activeSeekLoadControl = getActiveHlsSeekLoadControl();
                 if (activeSeekLoadControl != null && player != null) {
                     activeSeekLoadControl.onPlaybackReady(player.getCurrentPosition());
@@ -2059,32 +2161,58 @@ public class PlayerActivity extends Activity {
      * channels and local files keep the original error handling.
      */
     private boolean recoverCatchupPlayback() {
+        return recoverCatchupPlayback("source_error", C.TIME_UNSET);
+    }
+
+    private boolean recoverCatchupPlayback(String reason, long requestedResumePositionMs) {
         if (player == null || mPrefs.mediaUri == null || playerView == null
                 || isFinishing() || isDestroyed()) {
             return false;
         }
+        if (catchupRecoveryPending) {
+            HlsDiagnostics.log("CATCHUP_RECOVERY_ALREADY_PENDING reason=" + reason);
+            return true;
+        }
 
-        final long resumePositionMs = Math.max(0L, player.getCurrentPosition());
+        final long resumePositionMs = requestedResumePositionMs == C.TIME_UNSET
+                ? Math.max(0L, player.getCurrentPosition())
+                : Math.max(0L, requestedResumePositionMs);
         final boolean shouldResume = player.getPlayWhenReady();
         final MediaItem retryItem = player.getCurrentMediaItem() != null
                 ? player.getCurrentMediaItem()
                 : MediaItem.fromUri(mPrefs.mediaUri);
 
         catchupRecoveryAttempts++;
-        // Fast recovery: 250 ms, 500 ms, 1 s, 2 s, then at most 3 s.
-        // The cap still avoids continuously hammering an IPTV server.
+        final long recoveryGeneration = ++catchupRecoveryGeneration;
+        catchupRecoveryPending = true;
+        // Preserve the established capped delay for fatal source recovery.
         final long delayMs = Math.min(250L << Math.min(catchupRecoveryAttempts - 1, 4), 3000L);
+        HlsDiagnostics.log("CATCHUP_RECOVERY_SCHEDULED reason=" + reason
+                + " attempt=" + catchupRecoveryAttempts
+                + " resumePositionMs=" + resumePositionMs
+                + " shouldResume=" + shouldResume
+                + " delayMs=" + delayMs);
         updateLoading(true);
 
         playerView.postDelayed(() -> {
+            if (recoveryGeneration != catchupRecoveryGeneration) return;
             if (player == null || playerView == null || isFinishing() || isDestroyed()) {
+                catchupRecoveryPending = false;
                 return;
             }
             try {
+                // Recreate the HLS source, but always continue from the position saved
+                // when this recovery was scheduled. Do not jump to the live/growing edge.
                 player.setMediaItem(retryItem, resumePositionMs);
                 player.prepare();
                 player.setPlayWhenReady(shouldResume);
+                catchupRecoveryPending = false;
+                resetCatchupStallBaseline(resumePositionMs);
+                HlsDiagnostics.log("CATCHUP_RECOVERY_RECONNECTED reason=" + reason
+                        + " resumePositionMs=" + resumePositionMs
+                        + " shouldResume=" + shouldResume);
             } catch (Exception e) {
+                catchupRecoveryPending = false;
                 e.printStackTrace();
                 // Let the normal player error path decide whether another
                 // catch-up recovery is possible.
