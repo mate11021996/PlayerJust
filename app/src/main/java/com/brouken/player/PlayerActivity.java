@@ -2254,6 +2254,35 @@ public class PlayerActivity extends Activity {
                 player.setMediaItem(retryItem);
                 player.prepare();
                 player.setPlayWhenReady(shouldResume);
+
+                // Media3 can remain in BUFFERING while repeatedly retrying an
+                // unavailable HLS segment without surfacing a fatal PlayerError.
+                // Give this fresh live session time to connect, then retry with
+                // the existing capped backoff if playback still has not resumed.
+                playerView.postDelayed(() -> {
+                    if (recoveryGeneration != liveStreamRecoveryGeneration
+                            || player == null || playerView == null
+                            || !liveStreamRecoveryPending || !liveStreamRecoveryAttemptStarted
+                            || isFinishing() || isDestroyed()) {
+                        return;
+                    }
+                    if (!player.getPlayWhenReady()) {
+                        liveStreamRecoveryPending = false;
+                        liveStreamRecoveryAttemptStarted = false;
+                        HlsDiagnostics.log("LIVE_STREAM_RECOVERY_WATCHDOG_CANCELLED reason=user_paused");
+                        return;
+                    }
+                    if (player.isPlaying()) {
+                        return;
+                    }
+                    HlsDiagnostics.log("LIVE_STREAM_RECOVERY_WATCHDOG_RETRY attempt="
+                            + liveStreamRecoveryAttempts
+                            + " playbackState=" + player.getPlaybackState()
+                            + " positionMs=" + player.getCurrentPosition());
+                    liveStreamRecoveryPending = false;
+                    liveStreamRecoveryAttemptStarted = false;
+                    recoverLiveStream();
+                }, 25_000L);
             } catch (Exception error) {
                 HlsDiagnostics.log("LIVE_STREAM_RECOVERY_FAILED "
                         + error.getClass().getSimpleName());
