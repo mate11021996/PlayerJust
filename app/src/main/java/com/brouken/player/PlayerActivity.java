@@ -1741,8 +1741,8 @@ public class PlayerActivity extends Activity {
                         + " durationMs=" + (player != null ? player.getDuration() : -1)
                         + " seekable=" + window.isSeekable
                         + " dynamic=" + window.isDynamic
-                        + " windowDurationMs=" + window.durationMs
-                        + " defaultPositionMs=" + window.defaultPositionMs);
+                        + " windowDurationMs=" + window.getDurationMs()
+                        + " defaultPositionMs=" + window.getDefaultPositionMs());
             } else {
                 HlsDiagnostics.log("TIMELINE_CHANGED reason=" + reason + " windows=0");
             }
