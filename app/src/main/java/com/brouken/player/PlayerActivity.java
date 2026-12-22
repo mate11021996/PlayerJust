@@ -2119,8 +2119,9 @@ public class PlayerActivity extends Activity {
         final long generation = ++liveHlsSmartRecoveryGeneration;
         final long startedAtMs = android.os.SystemClock.elapsedRealtime();
         final long[] lastProgressAtMs = {startedAtMs};
-        final long[] lastPositionMs = {Math.max(0L, player.getCurrentPosition())};
-        final long maximumMonitorDurationMs = 45_000L;
+        // Live HLS can temporarily report a negative window-relative position.
+        // Keep the raw value so movement is not flattened to zero.
+        final long[] lastPositionMs = {player.getCurrentPosition()};
         final long stallThresholdMs = 3_000L;
 
         Runnable monitor = new Runnable() {
@@ -2144,18 +2145,20 @@ public class PlayerActivity extends Activity {
                 }
 
                 final long nowMs = android.os.SystemClock.elapsedRealtime();
-                final long positionMs = Math.max(0L, player.getCurrentPosition());
+                final long positionMs = player.getCurrentPosition();
                 final boolean isPlaying = player.isPlaying();
                 final int playbackState = player.getPlaybackState();
 
-                if (isPlaying && positionMs > lastPositionMs[0]) {
+                // A live HLS window can rebase the position in either direction.
+                // Any real position change while isPlaying indicates timeline motion;
+                // a flat position while playback is expected is the reliable stall.
+                if (isPlaying && positionMs != lastPositionMs[0]) {
                     lastPositionMs[0] = positionMs;
                     lastProgressAtMs[0] = nowMs;
                 }
 
                 final long noProgressMs = nowMs - lastProgressAtMs[0];
                 final boolean stalled = noProgressMs >= stallThresholdMs;
-                final boolean monitorExpired = nowMs - startedAtMs >= maximumMonitorDurationMs;
 
                 if (stalled) {
                     HlsDiagnostics.log("LIVE_HLS_SMART_RECOVERY_STALL_CONFIRMED host="
@@ -2171,15 +2174,9 @@ public class PlayerActivity extends Activity {
                     return;
                 }
 
-                if (monitorExpired) {
-                    HlsDiagnostics.log("LIVE_HLS_SMART_RECOVERY_MONITOR_ENDED"
-                            + " reason=playback_kept_progressing"
-                            + " host=" + serverHost
-                            + " positionMs=" + positionMs);
-                    liveHlsSmartRecoveryRunnable = null;
-                    return;
-                }
-
+                // Keep this watchdog alive for the lifetime of the Live HLS item.
+                // A finite monitor can expire while the player is still consuming
+                // buffered media, just before the next missing segment stops playback.
                 playerView.postDelayed(this, 1_000L);
             }
         };
@@ -2283,7 +2280,7 @@ public class PlayerActivity extends Activity {
 
         final long startedAtMs = android.os.SystemClock.elapsedRealtime();
         final long[] lastProgressAtMs = {startedAtMs};
-        final long[] lastPositionMs = {Math.max(0L, player.getCurrentPosition())};
+        final long[] lastPositionMs = {player.getCurrentPosition()};
         final long[] stableProgressStartedAtMs = {C.TIME_UNSET};
         final long startupGraceMs = 25_000L;
         final long stallThresholdMs = 6_000L;
@@ -2312,7 +2309,7 @@ public class PlayerActivity extends Activity {
                 }
 
                 final long nowMs = android.os.SystemClock.elapsedRealtime();
-                final long positionMs = Math.max(0L, player.getCurrentPosition());
+                final long positionMs = player.getCurrentPosition();
                 final boolean isPlaying = player.isPlaying();
 
                 if (positionMs > lastPositionMs[0]) {
