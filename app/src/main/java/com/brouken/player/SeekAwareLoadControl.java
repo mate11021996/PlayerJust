@@ -18,7 +18,7 @@ import java.util.concurrent.atomic.AtomicLong;
  * thresholds and is never installed for VOD or non-catch-up sources.
  */
 final class SeekAwareLoadControl extends DefaultLoadControl {
-    static final long SEEK_BUFFER_MS = 2_500L;
+    static final long SEEK_BUFFER_MS = 2_000L;
     private static final long SEEK_OVERRIDE_WINDOW_MS = 10_000L;
 
     private volatile long seekOverrideUntilRealtimeMs = C.TIME_UNSET;
