@@ -51,15 +51,18 @@ final class CatchupHlsRecovery {
             GrowingHlsDataSource.Factory growingDataSourceFactory,
             boolean enable404Recovery,
             boolean enableBackgroundPlaylistRefresh,
+            boolean enableLiveBackgroundPlaylistRefresh,
             SeekAwareLoadControl seekState) {
-        RecoveryController controller = new RecoveryController(enableBackgroundPlaylistRefresh);
+        RecoveryController controller = new RecoveryController(
+                enableBackgroundPlaylistRefresh, enableLiveBackgroundPlaylistRefresh);
         controller.setPlaylistDataSourceFactory(growingDataSourceFactory);
 
         HlsDataSourceFactory hlsDataSourceFactory = dataType -> {
             DataSource source = growingDataSourceFactory.createDataSource();
             HlsDiagnostics.log("HLS_DATA_SOURCE_CREATE dataType=" + dataType);
             if (dataType == C.DATA_TYPE_MANIFEST) {
-                return new PlaylistTrackingDataSource(source, controller, enableBackgroundPlaylistRefresh);
+                return new PlaylistTrackingDataSource(source, controller,
+                        enableBackgroundPlaylistRefresh, enableLiveBackgroundPlaylistRefresh);
             }
             // HLS uses separate data types for media, initialization data and keys.
             // A catch-up transport error can occur on any non-manifest request.
@@ -224,6 +227,8 @@ final class CatchupHlsRecovery {
         private static final long BACKGROUND_REFRESH_INITIAL_DELAY_MS = 1500L;
 
         private final boolean enableBackgroundPlaylistRefresh;
+        private final boolean enableLiveBackgroundPlaylistRefresh;
+        private volatile long liveBackgroundRefreshIntervalMs = 5_000L;
         private volatile BackgroundPlaylistRefreshRunnable backgroundRefreshRunnable;
         private volatile HlsPlaylistTracker tracker;
         private volatile Handler trackerHandler;
@@ -258,13 +263,22 @@ final class CatchupHlsRecovery {
 
         private long playlistVersion;
 
-        RecoveryController(boolean enableBackgroundPlaylistRefresh) {
+        RecoveryController(boolean enableBackgroundPlaylistRefresh,
+                           boolean enableLiveBackgroundPlaylistRefresh) {
             this.enableBackgroundPlaylistRefresh = enableBackgroundPlaylistRefresh;
+            this.enableLiveBackgroundPlaylistRefresh = enableLiveBackgroundPlaylistRefresh;
+        }
+
+        private long getBackgroundPlaylistRefreshIntervalMs() {
+            // Preserve the proven catch-up cadence exactly. Live HLS adapts its
+            // additional poll to the manifest's real segment cadence.
+            return enableBackgroundPlaylistRefresh
+                    ? BACKGROUND_REFRESH_INTERVAL_MS : liveBackgroundRefreshIntervalMs;
         }
 
         private void startBackgroundPlaylistRefresh() {
-            if (!enableBackgroundPlaylistRefresh || activePlaylistRequestUri == null
-                    || tracker == null || trackerHandler == null) {
+            if ((!enableBackgroundPlaylistRefresh && !enableLiveBackgroundPlaylistRefresh)
+                    || activePlaylistRequestUri == null || tracker == null || trackerHandler == null) {
                 return;
             }
             synchronized (this) {
@@ -273,7 +287,9 @@ final class CatchupHlsRecovery {
                         new BackgroundPlaylistRefreshRunnable(this, trackerHandler);
                 backgroundRefreshRunnable = runnable;
                 trackerHandler.postDelayed(runnable, BACKGROUND_REFRESH_INITIAL_DELAY_MS);
-                HlsDiagnostics.log("BACKGROUND_REFRESH_STARTED intervalMs=" + BACKGROUND_REFRESH_INTERVAL_MS);
+                String mode = enableBackgroundPlaylistRefresh ? "CATCHUP" : "LIVE_HLS";
+                HlsDiagnostics.log("BACKGROUND_REFRESH_STARTED mode=" + mode
+                        + " intervalMs=" + getBackgroundPlaylistRefreshIntervalMs());
             }
         }
 
@@ -317,8 +333,9 @@ final class CatchupHlsRecovery {
                 if (controller == null) return;
                 controller.refreshPlaylistInBackground();
                 // Weak reference prevents the main looper from retaining a released player.
-                if (controller.tracker != null && controller.trackerHandler == handler) {
-                    handler.postDelayed(this, BACKGROUND_REFRESH_INTERVAL_MS);
+                if (controller.backgroundRefreshRunnable == this
+                        && controller.tracker != null && controller.trackerHandler == handler) {
+                    handler.postDelayed(this, controller.getBackgroundPlaylistRefreshIntervalMs());
                 }
             }
         }
@@ -354,6 +371,37 @@ final class CatchupHlsRecovery {
                 }
             }
             return builder.build().toString();
+        }
+
+        private static long calculateLiveBackgroundRefreshIntervalMs(String body) {
+            double segmentCadenceSeconds = 0d;
+            java.util.regex.Matcher targetMatcher = java.util.regex.Pattern
+                    .compile("(?m)^#EXT-X-TARGETDURATION:[ \\t]*(\\d+)")
+                    .matcher(body);
+            if (targetMatcher.find()) {
+                try {
+                    segmentCadenceSeconds = Long.parseLong(targetMatcher.group(1));
+                } catch (NumberFormatException ignored) {
+                    // Fall back to the actual EXTINF durations below.
+                }
+            }
+
+            java.util.regex.Matcher segmentMatcher = java.util.regex.Pattern
+                    .compile("(?m)^#EXTINF:([0-9]+(?:\\.[0-9]+)?)")
+                    .matcher(body);
+            while (segmentMatcher.find()) {
+                try {
+                    double seconds = Double.parseDouble(segmentMatcher.group(1));
+                    if (!Double.isNaN(seconds) && !Double.isInfinite(seconds)) {
+                        segmentCadenceSeconds = Math.max(segmentCadenceSeconds, seconds);
+                    }
+                } catch (NumberFormatException ignored) {
+                    // Ignore malformed segment durations.
+                }
+            }
+            if (segmentCadenceSeconds <= 0d) return 5_000L;
+            long halfSegmentMs = Math.round(segmentCadenceSeconds * 500d);
+            return Math.max(3_500L, Math.min(15_000L, halfSegmentMs));
         }
 
         synchronized void onPlaylistLoaded(Uri requestUri, Uri uri, byte[] bytes) {
@@ -414,11 +462,27 @@ final class CatchupHlsRecovery {
             latestPlaylistSnapshotUri = uri;
             activePlaylistUri = uri;
             notifyAll();
+            boolean endList = body.contains("#EXT-X-ENDLIST");
+            boolean vodPlaylist = body.contains("#EXT-X-PLAYLIST-TYPE:VOD");
+            if (enableLiveBackgroundPlaylistRefresh && !endList && !vodPlaylist) {
+                liveBackgroundRefreshIntervalMs = calculateLiveBackgroundRefreshIntervalMs(body);
+            }
             HlsDiagnostics.log("PLAYLIST_PARSED uri=" + safeUri(uri) + " mediaSequence=" + mediaSequence
                     + " segments=" + segments.size() + " version=" + playlistVersion
                     + " targetDuration=" + tagValue(body, "#EXT-X-TARGETDURATION:")
-                    + " endList=" + body.contains("#EXT-X-ENDLIST"));
-            startBackgroundPlaylistRefresh();
+                    + " endList=" + endList
+                    + " liveRefreshIntervalMs="
+                    + (enableLiveBackgroundPlaylistRefresh && !endList && !vodPlaylist
+                        ? liveBackgroundRefreshIntervalMs : -1L));
+            if (enableLiveBackgroundPlaylistRefresh) {
+                if (endList || vodPlaylist) {
+                    stopBackgroundPlaylistRefresh();
+                } else {
+                    startBackgroundPlaylistRefresh();
+                }
+            } else if (enableBackgroundPlaylistRefresh) {
+                startBackgroundPlaylistRefresh();
+            }
         }
 
         synchronized Long findSequenceForSegment(Uri segmentUri) {
@@ -665,15 +729,17 @@ final class CatchupHlsRecovery {
         private final DataSource upstream;
         private final RecoveryController controller;
         private final boolean normalizeTargetDuration;
+        private final boolean analyzeLivePlaylist;
         private Uri playlistUri;
         private byte[] playlistBytes;
         private int playlistPosition;
 
         PlaylistTrackingDataSource(DataSource upstream, RecoveryController controller,
-                                   boolean normalizeTargetDuration) {
+                                   boolean normalizeTargetDuration, boolean analyzeLivePlaylist) {
             this.upstream = upstream;
             this.controller = controller;
             this.normalizeTargetDuration = normalizeTargetDuration;
+            this.analyzeLivePlaylist = analyzeLivePlaylist;
         }
 
         @Override
@@ -728,7 +794,9 @@ final class CatchupHlsRecovery {
 
                     // Read-only analysis of the original catch-up manifest. The same bytes
                     // continue through the existing normalization and Media3 pipeline.
-                    if (normalizeTargetDuration) {
+                    if (normalizeTargetDuration || analyzeLivePlaylist) {
+                        // Read-only segment-duration analysis for catch-up and recognized
+                        // live HLS. Only catch-up manifests are ever normalized below.
                         HlsDiagnostics.analyzePlaylist(bytes);
                     }
 
