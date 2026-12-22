@@ -2236,6 +2236,14 @@ public class PlayerActivity extends Activity {
                     || isLikelyCatchupUrl()) {
                 return;
             }
+            // Do not reopen an old item if it has already recovered by itself,
+            // or if the user changed the play/pause state while the retry was waiting.
+            if (!liveStreamRecoveryPending || player.getPlayWhenReady() != shouldResume) {
+                liveStreamRecoveryPending = false;
+                liveStreamRecoveryAttemptStarted = false;
+                HlsDiagnostics.log("LIVE_STREAM_RECOVERY_CANCELLED reason=play_state_changed");
+                return;
+            }
             try {
                 liveStreamRecoveryAttemptStarted = true;
                 HlsDiagnostics.log("LIVE_STREAM_RECOVERY_ATTEMPT_STARTED attempt="
