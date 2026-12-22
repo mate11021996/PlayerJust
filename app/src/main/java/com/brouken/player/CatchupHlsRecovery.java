@@ -296,6 +296,9 @@ final class CatchupHlsRecovery {
         // it can issue a renewed segment URL/token. Return to normal cadence after
         // a complete media segment is received.
         private volatile boolean liveTokenRefreshMode;
+        // A tracker refresh can be ignored while Media3 already has a playlist
+        // request in flight. Use a separate loader thread for a real portal GET.
+        private boolean livePortalDirectRefreshInFlight;
         private long liveSegmentTimeoutWindowStartedMs = C.TIME_UNSET;
         private long liveSegmentTimeoutLastFailureMs = C.TIME_UNSET;
         private long liveSegmentTimeoutBaselineSequence = C.TIME_UNSET;
@@ -400,10 +403,46 @@ final class CatchupHlsRecovery {
                 // Use the original URI registered by Media3, not the redirect target.
                 // Media3 ignores this call while the same playlist request is in flight.
                 currentTracker.refreshPlaylist(requestUri);
+                // Do not mistake tracker.refreshPlaylist() for a guaranteed HTTP
+                // request: Media3 may silently coalesce it with an in-flight load.
+                // During a Live outage, explicitly fetch the original portal URL
+                // using its captured request spec so fresh segment URLs/tokens can
+                // be observed even while the tracker is busy.
+                refreshLivePortalDirectlyAsync(requestUri);
             } catch (RuntimeException error) {
                 Log.w(TAG, "Background HLS playlist refresh failed for "
                         + safeUri(requestUri), error);
             }
+        }
+
+        private void refreshLivePortalDirectlyAsync(Uri playlistUri) {
+            if (!enableLiveBackgroundPlaylistRefresh || !liveTokenRefreshMode
+                    || playlistUri == null) {
+                return;
+            }
+            synchronized (this) {
+                if (livePortalDirectRefreshInFlight) return;
+                livePortalDirectRefreshInFlight = true;
+            }
+            Thread refreshThread = new Thread(() -> {
+                long beforeVersion = getPlaylistVersion(playlistUri);
+                HlsDiagnostics.log("LIVE_HLS_PORTAL_DIRECT_REFRESH_STARTED originalPortal=true"
+                        + " previousVersion=" + beforeVersion);
+                try {
+                    fetchPlaylistDirectly(playlistUri);
+                    long afterVersion = getPlaylistVersion(playlistUri);
+                    HlsDiagnostics.log("LIVE_HLS_PORTAL_DIRECT_REFRESH_FINISHED"
+                            + " previousVersion=" + beforeVersion
+                            + " currentVersion=" + afterVersion
+                            + " playlistUpdated=" + (afterVersion > beforeVersion));
+                } finally {
+                    synchronized (RecoveryController.this) {
+                        livePortalDirectRefreshInFlight = false;
+                    }
+                }
+            }, "LiveHlsPortalRefresh");
+            refreshThread.setDaemon(true);
+            refreshThread.start();
         }
 
         private static final class BackgroundPlaylistRefreshRunnable implements Runnable {
