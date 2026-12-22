@@ -777,17 +777,50 @@ final class CatchupHlsRecovery {
          */
         synchronized boolean isGrowingCatchupLastSegment(Uri segmentUri, Long sequence) {
             if (!enableCatchupOutagePortalRefresh || segmentUri == null || sequence == null) {
+                HlsDiagnostics.log("CATCHUP_GROWING_SEGMENT_NOT_TAIL reason=feature_or_identity_missing"
+                        + " enabled=" + enableCatchupOutagePortalRefresh
+                        + " sequence=" + sequence
+                        + " uri=" + safeUri(segmentUri));
                 return false;
             }
-            PlaylistSnapshot snapshot = latestSnapshotFor(activePlaylistUri);
-            if (snapshot == null || snapshot.endList || snapshot.vodPlaylist) return false;
+
+            // The playlist response URI can differ from the URI Media3 uses to
+            // identify the tracker bundle after a portal redirect. There is only
+            // one active media playlist for this player instance, so use the
+            // newest validated snapshot rather than looking it up again by the
+            // possibly redirected tracker URI.
+            PlaylistSnapshot snapshot = latestPlaylistSnapshot;
+            if (snapshot == null) {
+                HlsDiagnostics.log("CATCHUP_GROWING_SEGMENT_NOT_TAIL reason=no_snapshot"
+                        + " sequence=" + sequence + " uri=" + safeUri(segmentUri));
+                return false;
+            }
+            if (snapshot.endList || snapshot.vodPlaylist) {
+                HlsDiagnostics.log("CATCHUP_GROWING_SEGMENT_NOT_TAIL reason=final_playlist"
+                        + " sequence=" + sequence + " endList=" + snapshot.endList
+                        + " vod=" + snapshot.vodPlaylist);
+                return false;
+            }
             Uri listedUri = snapshot.segmentsBySequence.get(sequence);
-            if (listedUri == null || !listedUri.equals(segmentUri)) return false;
+            if (listedUri == null || !listedUri.equals(segmentUri)) {
+                HlsDiagnostics.log("CATCHUP_GROWING_SEGMENT_NOT_TAIL reason=segment_uri_mismatch"
+                        + " sequence=" + sequence
+                        + " listedUri=" + safeUri(listedUri)
+                        + " requestedUri=" + safeUri(segmentUri)
+                        + " playlistVersion=" + snapshot.version);
+                return false;
+            }
             long lastSequence = Long.MIN_VALUE;
             for (Long candidate : snapshot.segmentsBySequence.keySet()) {
                 if (candidate != null && candidate > lastSequence) lastSequence = candidate;
             }
-            return sequence == lastSequence;
+            boolean isLast = sequence.longValue() == lastSequence;
+            if (!isLast) {
+                HlsDiagnostics.log("CATCHUP_GROWING_SEGMENT_NOT_TAIL reason=not_latest_sequence"
+                        + " sequence=" + sequence + " lastSequence=" + lastSequence
+                        + " playlistVersion=" + snapshot.version);
+            }
+            return isLast;
         }
 
         void recordCatchupTransportFailure(IOException error, String phase) {
