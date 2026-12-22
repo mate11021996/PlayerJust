@@ -267,9 +267,11 @@ final class CatchupHlsRecovery {
     private static final class RecoveryController {
         private static final long BACKGROUND_REFRESH_INTERVAL_MS = 3500L;
         private static final long BACKGROUND_REFRESH_INITIAL_DELAY_MS = 1500L;
-        private static final int LIVE_HLS_UNREACHABLE_THRESHOLD = 3;
-        private static final long LIVE_HLS_FAILURE_WINDOW_MS = 45_000L;
-        private static final long LIVE_HLS_PLAYLIST_FRESHNESS_MS = 15_000L;
+        // Two full connection timeouts are enough to identify a dead segment host
+        // when the HLS media playlist is still being fetched successfully.
+        private static final int LIVE_HLS_UNREACHABLE_THRESHOLD = 2;
+        private static final long LIVE_HLS_FAILURE_WINDOW_MS = 35_000L;
+        private static final long LIVE_HLS_PLAYLIST_FRESHNESS_MS = 20_000L;
 
         private final boolean enableBackgroundPlaylistRefresh;
         private final boolean enableLiveBackgroundPlaylistRefresh;
@@ -611,15 +613,18 @@ final class CatchupHlsRecovery {
                         + " mediaSequence=" + mediaSequence
                         + " baselineSequence=" + liveSegmentTimeoutBaselineSequence);
 
+                // Do not require MEDIA-SEQUENCE to advance. A provider can keep
+                // returning a fresh but frozen playlist while its segment host is down;
+                // that is also a real live-stream outage and must not suppress recovery.
                 shouldNotify = failureCount >= LIVE_HLS_UNREACHABLE_THRESHOLD
-                        && playlistFresh && playlistAdvanced && !liveSegmentTimeoutReported;
+                        && playlistFresh && !liveSegmentTimeoutReported;
                 if (shouldNotify) liveSegmentTimeoutReported = true;
             }
 
             if (shouldNotify) {
                 HlsDiagnostics.log("LIVE_HLS_SEGMENT_SERVER_UNREACHABLE host=" + serverHost
                         + " consecutiveTimeouts=" + failureCount
-                        + " playlistResponsive=true playlistAdvanced=true"
+                        + " playlistResponsive=true playlistAdvanced=" + playlistAdvanced
                         + " mediaSequence=" + mediaSequence);
                 if (liveHlsRecoveryListener != null) {
                     liveHlsRecoveryListener.onSegmentServerUnreachable(
