@@ -333,13 +333,18 @@ final class CatchupHlsRecovery {
             final long version;
             final long mediaSequence;
             final long loadedAtRealtimeMs;
+            final boolean endList;
+            final boolean vodPlaylist;
             final Map<Long, Uri> segmentsBySequence;
             final Map<String, Long> sequenceByUri;
             PlaylistSnapshot(long version, long mediaSequence, long loadedAtRealtimeMs,
+                             boolean endList, boolean vodPlaylist,
                              Map<Long, Uri> segmentsBySequence) {
                 this.version = version;
                 this.mediaSequence = mediaSequence;
                 this.loadedAtRealtimeMs = loadedAtRealtimeMs;
+                this.endList = endList;
+                this.vodPlaylist = vodPlaylist;
                 this.segmentsBySequence = segmentsBySequence;
                 this.sequenceByUri = new HashMap<>();
                 for (Map.Entry<Long, Uri> entry : segmentsBySequence.entrySet()) {
@@ -710,17 +715,17 @@ final class CatchupHlsRecovery {
                             + playlistIdentityChanged + " oldUrlsDiscarded=true");
                 }
             }
+            boolean endList = body.contains("#EXT-X-ENDLIST");
+            boolean vodPlaylist = body.contains("#EXT-X-PLAYLIST-TYPE:VOD");
             playlistVersion++;
             PlaylistSnapshot snapshot = new PlaylistSnapshot(
                     playlistVersion, mediaSequence,
-                    android.os.SystemClock.elapsedRealtime(), segments);
+                    android.os.SystemClock.elapsedRealtime(), endList, vodPlaylist, segments);
             playlistSnapshots.put(key, snapshot);
             latestPlaylistSnapshot = snapshot;
             latestPlaylistSnapshotUri = uri;
             activePlaylistUri = uri;
             notifyAll();
-            boolean endList = body.contains("#EXT-X-ENDLIST");
-            boolean vodPlaylist = body.contains("#EXT-X-PLAYLIST-TYPE:VOD");
             if (enableLiveBackgroundPlaylistRefresh) {
                 // Smart reconnects are allowed only after a real, non-VOD live
                 // media playlist has been positively identified.
@@ -762,6 +767,27 @@ final class CatchupHlsRecovery {
                 if (matching != null) return matching;
             }
             return latestPlaylistSnapshot;
+        }
+
+        /**
+         * A few IPTV catch-up portals expose the newest EVENT segment as a growing
+         * file. Its HTTP Content-Length can describe only the bytes available at the
+         * instant of the request, even though EXTINF advertises the full segment.
+         * Keep reading the current tail until a following segment is published.
+         */
+        synchronized boolean isGrowingCatchupLastSegment(Uri segmentUri, Long sequence) {
+            if (!enableCatchupOutagePortalRefresh || segmentUri == null || sequence == null) {
+                return false;
+            }
+            PlaylistSnapshot snapshot = latestSnapshotFor(activePlaylistUri);
+            if (snapshot == null || snapshot.endList || snapshot.vodPlaylist) return false;
+            Uri listedUri = snapshot.segmentsBySequence.get(sequence);
+            if (listedUri == null || !listedUri.equals(segmentUri)) return false;
+            long lastSequence = Long.MIN_VALUE;
+            for (Long candidate : snapshot.segmentsBySequence.keySet()) {
+                if (candidate != null && candidate > lastSequence) lastSequence = candidate;
+            }
+            return sequence == lastSequence;
         }
 
         void recordCatchupTransportFailure(IOException error, String phase) {
@@ -1355,6 +1381,9 @@ final class CatchupHlsRecovery {
         private long bytesRead;
         private long expectedLength = C.LENGTH_UNSET;
         private int transientRetryIndex;
+        private Long requestedSegmentSequence;
+        private boolean catchupGrowingTailActive;
+        private boolean catchupGrowingTailFinalProbeDone;
 
         SegmentRetryDataSource(DataSource upstream, RecoveryController controller, int dataType,
                                 SeekAwareLoadControl seekState) {
@@ -1425,7 +1454,10 @@ final class CatchupHlsRecovery {
             bytesRead = 0L;
             expectedLength = C.LENGTH_UNSET;
             transientRetryIndex = 0;
-            Long requestedSequence = controller.findSequenceForSegment(dataSpec.uri);
+            requestedSegmentSequence = controller.findSequenceForSegment(dataSpec.uri);
+            catchupGrowingTailActive = false;
+            catchupGrowingTailFinalProbeDone = false;
+            Long requestedSequence = requestedSegmentSequence;
             long seekElapsedMs = seekState == null ? C.TIME_UNSET : seekState.getSeekElapsedRealtimeMs();
             HlsDiagnostics.log("SEGMENT_REQUEST dataType=" + dataType + " uri=" + safeUri(dataSpec.uri)
                     + " sequence=" + requestedSequence
@@ -1591,6 +1623,78 @@ final class CatchupHlsRecovery {
             openWithRecovery(resumeSpec);
         }
 
+        /**
+         * If this is the current last segment of a non-final catch-up playlist,
+         * probe the same URL with HTTP Range after EOF. The probe is repeated while
+         * that segment remains the playlist tail. When the next segment appears,
+         * make one final range request and then let Media3 finish this chunk.
+         */
+        private boolean continueGrowingCatchupTail() throws IOException {
+            if (dataType != C.DATA_TYPE_MEDIA || segmentBaseSpec == null) return false;
+            Long sequence = requestedSegmentSequence != null
+                    ? requestedSegmentSequence
+                    : controller.findSequenceForSegment(segmentBaseSpec.uri);
+            if (sequence == null) return false;
+
+            while (true) {
+                boolean isLastSegment = controller.isGrowingCatchupLastSegment(
+                        segmentBaseSpec.uri, sequence);
+                if (isLastSegment) {
+                    if (!catchupGrowingTailActive) {
+                        catchupGrowingTailActive = true;
+                        HlsDiagnostics.log("CATCHUP_GROWING_SEGMENT_WAIT_START sequence="
+                                + sequence + " bytesRead=" + bytesRead
+                                + " intervalMs=2000");
+                    }
+                } else if (!catchupGrowingTailActive || catchupGrowingTailFinalProbeDone) {
+                    return false;
+                } else {
+                    catchupGrowingTailFinalProbeDone = true;
+                    HlsDiagnostics.log("CATCHUP_GROWING_SEGMENT_FINAL_RANGE_PROBE sequence="
+                            + sequence + " bytesRead=" + bytesRead);
+                }
+
+                sleepForRetryIfCurrent(isLastSegment ? 2_000L : 250L,
+                        "growing catch-up HLS segment");
+                throwIfSuperseded();
+                boolean stillLastSegment = controller.isGrowingCatchupLastSegment(
+                        segmentBaseSpec.uri, sequence);
+                if (!stillLastSegment) catchupGrowingTailFinalProbeDone = true;
+
+                closeQuietly(upstream);
+                DataSpec resumeSpec = resumeAt(segmentBaseSpec, bytesRead);
+                try {
+                    long resumedLength = openWithRecovery(resumeSpec);
+                    HlsDiagnostics.log("CATCHUP_GROWING_SEGMENT_RANGE_RESULT sequence="
+                            + sequence + " bytesRead=" + bytesRead
+                            + " responseLength=" + resumedLength
+                            + " stillLastSegment=" + stillLastSegment);
+                    if (resumedLength != 0L) return true;
+                    if (!stillLastSegment) {
+                        HlsDiagnostics.log("CATCHUP_GROWING_SEGMENT_FINALIZED sequence="
+                                + sequence + " totalBytes=" + bytesRead);
+                        return false;
+                    }
+                } catch (HttpDataSource.InvalidResponseCodeException error) {
+                    if (error.responseCode == 416) {
+                        HlsDiagnostics.log("CATCHUP_GROWING_SEGMENT_RANGE_NOT_READY sequence="
+                                + sequence + " bytesRead=" + bytesRead
+                                + " stillLastSegment=" + stillLastSegment);
+                        if (!stillLastSegment) {
+                            HlsDiagnostics.log("CATCHUP_GROWING_SEGMENT_FINALIZED sequence="
+                                    + sequence + " totalBytes=" + bytesRead);
+                            return false;
+                        }
+                        // A growing resource may not have appended new bytes yet.
+                        // Retry after the next bounded wait without treating 416 as
+                        // a transport failure or restarting playback.
+                        continue;
+                    }
+                    throw error;
+                }
+            }
+        }
+
         @Override
         public int read(byte[] buffer, int offset, int length) throws IOException {
             while (true) {
@@ -1604,6 +1708,9 @@ final class CatchupHlsRecovery {
                         if (expectedLength != C.LENGTH_UNSET && bytesRead < expectedLength) {
                             retryRead(new EOFException("HLS segment ended at " + bytesRead
                                     + " bytes; expected " + expectedLength));
+                            continue;
+                        }
+                        if (continueGrowingCatchupTail()) {
                             continue;
                         }
                         if (!completionLogged) {
@@ -1658,6 +1765,9 @@ final class CatchupHlsRecovery {
             bytesRead = 0L;
             expectedLength = C.LENGTH_UNSET;
             transientRetryIndex = 0;
+            requestedSegmentSequence = null;
+            catchupGrowingTailActive = false;
+            catchupGrowingTailFinalProbeDone = false;
             upstream.close();
         }
     }
