@@ -672,11 +672,17 @@ final class CatchupHlsRecovery {
             }
 
             String key = playlistSnapshotKey(uri);
-            PlaylistSnapshot previousSnapshot = playlistSnapshots.get(key);
-            int replacedSegmentUrls = 0;
-            int rotatedTokenUrls = 0;
             boolean discardOldUrlsDuringOutage = enableLiveBackgroundPlaylistRefresh
                     || (enableCatchupOutagePortalRefresh && catchupOutageRefreshActive);
+            PlaylistSnapshot previousSnapshot = playlistSnapshots.get(key);
+            boolean playlistIdentityChanged = discardOldUrlsDuringOutage
+                    && latestPlaylistSnapshotUri != null
+                    && !playlistSnapshotKey(latestPlaylistSnapshotUri).equals(key);
+            if (previousSnapshot == null && discardOldUrlsDuringOutage) {
+                previousSnapshot = latestPlaylistSnapshot;
+            }
+            int replacedSegmentUrls = 0;
+            int rotatedTokenUrls = 0;
             if (previousSnapshot != null && discardOldUrlsDuringOutage) {
                 for (Map.Entry<Long, Uri> entry : segments.entrySet()) {
                     Uri oldSegmentUri = previousSnapshot.segmentsBySequence.get(entry.getKey());
@@ -689,9 +695,10 @@ final class CatchupHlsRecovery {
                     }
                 }
             }
-            if (replacedSegmentUrls > 0 && discardOldUrlsDuringOutage) {
+            if ((replacedSegmentUrls > 0 || playlistIdentityChanged) && discardOldUrlsDuringOutage) {
                 // Keep only the newest manifest snapshot during an outage. Old
-                // segment URLs, including expired-token URLs, must not be reused.
+                // segment URLs, including expired-token URLs or URLs from a previous
+                // redirected host, must not be reused.
                 playlistSnapshots.clear();
                 String mode = enableCatchupOutagePortalRefresh ? "CATCHUP" : "LIVE_HLS";
                 if (rotatedTokenUrls > 0) {
@@ -699,7 +706,8 @@ final class CatchupHlsRecovery {
                             + rotatedTokenUrls + " oldTokenDiscarded=true");
                 } else {
                     HlsDiagnostics.log(mode + "_SEGMENT_URLS_UPDATED changed="
-                            + replacedSegmentUrls + " oldUrlsDiscarded=true");
+                            + replacedSegmentUrls + " playlistIdentityChanged="
+                            + playlistIdentityChanged + " oldUrlsDiscarded=true");
                 }
             }
             playlistVersion++;
