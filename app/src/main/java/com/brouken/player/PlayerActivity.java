@@ -1339,7 +1339,7 @@ public class PlayerActivity extends Activity {
                     // thresholds remain 4s/8s; only a post-seek start can use 2s.
                     // This is separate from the larger catch-up buffer and its 1s seek.
                     liveHlsSeekLoadControl = new SeekAwareLoadControl(
-                            20_000L, 30_000L, 2_000L);
+                            20_000, 30_000, 2_000L);
                     playerBuilder.setLoadControl(liveHlsSeekLoadControl);
                     HlsDiagnostics.log("LIVE_HLS_CONFIG enabled=true minBufferMs=20000"
                             + " maxBufferMs=30000 startupBufferMs=4000"
