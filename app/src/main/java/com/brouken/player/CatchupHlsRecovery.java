@@ -23,6 +23,8 @@ import java.io.ByteArrayOutputStream;
 import java.io.EOFException;
 import java.io.IOException;
 import java.io.InterruptedIOException;
+import java.net.ConnectException;
+import java.net.NoRouteToHostException;
 import java.net.SocketException;
 import java.net.SocketTimeoutException;
 import java.net.UnknownHostException;
@@ -134,14 +136,24 @@ final class CatchupHlsRecovery {
     }
 
 
-    private static boolean isConnectionTimeout(IOException error) {
+    private static boolean isLiveSegmentTransportFailure(IOException error) {
         Throwable current = error;
         while (current != null) {
-            if (current instanceof SocketTimeoutException) {
-                String message = current.getMessage();
-                if (message != null) {
-                    String lower = message.toLowerCase(java.util.Locale.ROOT);
-                    if (lower.contains("connect") || lower.contains("connection")) return true;
+            // Segment delivery can fail either while opening the TCP connection
+            // or after it has opened and started transferring bytes.
+            if (current instanceof SocketTimeoutException
+                    || current instanceof ConnectException
+                    || current instanceof UnknownHostException
+                    || current instanceof NoRouteToHostException) {
+                return true;
+            }
+            if (current instanceof SocketException && current.getMessage() != null) {
+                String message = current.getMessage().toLowerCase(java.util.Locale.ROOT);
+                if (message.contains("connection reset")
+                        || message.contains("connection aborted")
+                        || message.contains("broken pipe")
+                        || message.contains("network is unreachable")) {
+                    return true;
                 }
             }
             current = current.getCause();
@@ -300,6 +312,8 @@ final class CatchupHlsRecovery {
         private volatile boolean initialRequestReturnedMediaPlaylist;
         private volatile PlaylistSnapshot latestPlaylistSnapshot;
         private volatile Uri latestPlaylistSnapshotUri;
+        // Keep the actual media-segment response host; portal request URLs often redirect.
+        private volatile Uri latestLiveSegmentResponseUri;
         private final Map<String, PlaylistSnapshot> playlistSnapshots = new HashMap<>();
 
         private static final class PlaylistSnapshot {
@@ -571,14 +585,18 @@ final class CatchupHlsRecovery {
             return latestPlaylistSnapshot;
         }
 
-        void recordLiveHlsConnectionTimeout(Uri playlistUri, Uri segmentUri, IOException error) {
+        void recordLiveHlsTransportFailure(Uri playlistUri, Uri segmentUri,
+                                          Uri responseUri, IOException error, String phase) {
             if (!enableLiveBackgroundPlaylistRefresh || !liveHlsManifestConfirmed
-                    || !isConnectionTimeout(error)) {
+                    || !isLiveSegmentTransportFailure(error)) {
                 return;
             }
 
             final long now = android.os.SystemClock.elapsedRealtime();
-            final String serverHost = connectionTimeoutHost(error, segmentUri);
+            Uri hostFallbackUri = responseUri != null ? responseUri
+                    : (latestLiveSegmentResponseUri != null
+                        ? latestLiveSegmentResponseUri : segmentUri);
+            final String serverHost = connectionTimeoutHost(error, hostFallbackUri);
             final boolean shouldNotify;
             final int failureCount;
             final long mediaSequence;
@@ -606,8 +624,11 @@ final class CatchupHlsRecovery {
                 playlistAdvanced = playlistFresh
                         && liveSegmentTimeoutBaselineSequence != C.TIME_UNSET
                         && mediaSequence > liveSegmentTimeoutBaselineSequence;
-                HlsDiagnostics.log("LIVE_HLS_SEGMENT_CONNECT_TIMEOUT host=" + serverHost
-                        + " consecutiveTimeouts=" + failureCount
+                String failureTag = "READ".equals(phase)
+                        ? "LIVE_HLS_SEGMENT_READ_TIMEOUT"
+                        : "LIVE_HLS_SEGMENT_CONNECT_TIMEOUT";
+                HlsDiagnostics.log(failureTag + " host=" + serverHost
+                        + " consecutiveFailures=" + failureCount
                         + " playlistFresh=" + playlistFresh
                         + " playlistAdvanced=" + playlistAdvanced
                         + " mediaSequence=" + mediaSequence
@@ -623,7 +644,8 @@ final class CatchupHlsRecovery {
 
             if (shouldNotify) {
                 HlsDiagnostics.log("LIVE_HLS_SEGMENT_SERVER_UNREACHABLE host=" + serverHost
-                        + " consecutiveTimeouts=" + failureCount
+                        + " consecutiveFailures=" + failureCount
+                        + " triggerPhase=" + phase
                         + " playlistResponsive=true playlistAdvanced=" + playlistAdvanced
                         + " mediaSequence=" + mediaSequence);
                 if (liveHlsRecoveryListener != null) {
@@ -633,8 +655,21 @@ final class CatchupHlsRecovery {
             }
         }
 
-        synchronized void noteLiveHlsSegmentConnected(Uri segmentUri) {
-            if (!enableLiveBackgroundPlaylistRefresh || liveSegmentTimeoutCount == 0) return;
+        synchronized void noteLiveHlsSegmentOpened(Uri segmentUri, Uri responseUri) {
+            if (enableLiveBackgroundPlaylistRefresh && responseUri != null
+                    && responseUri.getHost() != null) {
+                latestLiveSegmentResponseUri = responseUri;
+            }
+        }
+
+        synchronized void noteLiveHlsSegmentCompleted(Uri segmentUri, Uri responseUri) {
+            if (!enableLiveBackgroundPlaylistRefresh) return;
+            if (responseUri != null && responseUri.getHost() != null) {
+                latestLiveSegmentResponseUri = responseUri;
+            }
+            // An open TCP connection is not proof that the complete media segment
+            // reached the player. Clear failures only after a complete segment read.
+            if (liveSegmentTimeoutCount == 0) return;
             if (liveSegmentTimeoutReported) {
                 HlsDiagnostics.log("LIVE_HLS_SEGMENT_SERVER_RECOVERED host="
                         + (liveSegmentTimeoutHost == null ? "unknown" : liveSegmentTimeoutHost));
@@ -1218,7 +1253,7 @@ final class CatchupHlsRecovery {
                     throwIfSuperseded();
                     expectedLength = length == C.LENGTH_UNSET ? C.LENGTH_UNSET : bytesRead + length;
                     if (dataType == C.DATA_TYPE_MEDIA) {
-                        controller.noteLiveHlsSegmentConnected(currentSpec.uri);
+                        controller.noteLiveHlsSegmentOpened(currentSpec.uri, upstream.getUri());
                     }
                     long openDurationMs = Math.max(0L,
                             android.os.SystemClock.elapsedRealtime() - requestStartedAtRealtimeMs);
@@ -1238,7 +1273,8 @@ final class CatchupHlsRecovery {
                     HlsDiagnostics.log("SEGMENT_OPEN_ERROR uri=" + safeUri(currentSpec.uri)
                             + " sequence=" + segmentSequence + " " + describeHttpFailure(error));
                     if (dataType == C.DATA_TYPE_MEDIA) {
-                        controller.recordLiveHlsConnectionTimeout(playlistUri, currentSpec.uri, error);
+                        controller.recordLiveHlsTransportFailure(
+                                playlistUri, currentSpec.uri, upstream.getUri(), error, "OPEN");
                     }
                     if (isExpiredSegment(error) && expiredRetryIndex < RETRY_DELAYS_MS.length) {
                         // Replacing a segment after bytes have already been passed to the
@@ -1324,6 +1360,12 @@ final class CatchupHlsRecovery {
             HlsDiagnostics.log("SEGMENT_READ_ERROR uri="
                     + safeUri(segmentBaseSpec == null ? null : segmentBaseSpec.uri)
                     + " bytesRead=" + bytesRead + " " + describeHttpFailure(error));
+            if (dataType == C.DATA_TYPE_MEDIA) {
+                controller.recordLiveHlsTransportFailure(
+                        controller.activePlaylistUri,
+                        segmentBaseSpec == null ? null : segmentBaseSpec.uri,
+                        upstream.getUri(), error, "READ");
+            }
             long[] retryDelays = retryDelaysForCurrentRequest();
             if (!isTransient(error) || transientRetryIndex >= retryDelays.length) {
                 throw error;
@@ -1355,6 +1397,11 @@ final class CatchupHlsRecovery {
                         }
                         if (!completionLogged) {
                             completionLogged = true;
+                            if (dataType == C.DATA_TYPE_MEDIA) {
+                                controller.noteLiveHlsSegmentCompleted(
+                                        segmentBaseSpec == null ? null : segmentBaseSpec.uri,
+                                        upstream.getUri());
+                            }
                             long elapsedMs = Math.max(0L,
                                     android.os.SystemClock.elapsedRealtime() - requestStartedAtRealtimeMs);
                             HlsDiagnostics.log("SEGMENT_READ_COMPLETE dataType=" + dataType
