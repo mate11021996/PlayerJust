@@ -34,7 +34,7 @@ final class SeekAwareLoadControl extends DefaultLoadControl {
     }
 
     // Live HLS uses a separate, smaller buffer reserve from catch-up.
-    SeekAwareLoadControl(long minBufferMs, long maxBufferMs, long seekBufferMs) {
+    SeekAwareLoadControl(int minBufferMs, int maxBufferMs, long seekBufferMs) {
         super(
                 new DefaultAllocator(true, C.DEFAULT_BUFFER_SEGMENT_SIZE),
                 minBufferMs,
