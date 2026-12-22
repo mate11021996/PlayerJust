@@ -1,0 +1,124 @@
+package com.brouken.player;
+
+import android.os.SystemClock;
+
+import androidx.media3.common.C;
+import androidx.media3.common.util.Util;
+import androidx.media3.exoplayer.DefaultLoadControl;
+import androidx.media3.exoplayer.LoadControl;
+import androidx.media3.exoplayer.upstream.DefaultAllocator;
+
+import java.util.concurrent.atomic.AtomicLong;
+
+/**
+ * Seek-aware HLS buffer policy used with separate settings for catch-up and live.
+ * Media3's normal HLS loader continues to choose and load the target segment.
+ *
+ * The temporary seek override does not change the 4s startup or 8s rebuffer
+ * thresholds. This load control is not installed for VOD or non-HLS sources.
+ */
+final class SeekAwareLoadControl extends DefaultLoadControl {
+    static final long SEEK_BUFFER_MS = 1_000L;
+    private static final long SEEK_OVERRIDE_WINDOW_MS = 10_000L;
+
+    private final long seekBufferMs;
+    private volatile long seekOverrideUntilRealtimeMs = C.TIME_UNSET;
+    private final AtomicLong seekGeneration = new AtomicLong();
+    private volatile long latestSeekTargetPositionMs = C.TIME_UNSET;
+    private volatile long latestSeekStartedAtRealtimeMs = C.TIME_UNSET;
+    private volatile long readyLoggedGeneration = -1L;
+
+    // Keep the original constructor and exact catch-up values unchanged.
+    SeekAwareLoadControl() {
+        this(75_000, 150_000, SEEK_BUFFER_MS);
+    }
+
+    // Live HLS uses a separate, smaller buffer reserve from catch-up.
+    SeekAwareLoadControl(int minBufferMs, int maxBufferMs, long seekBufferMs) {
+        super(
+                new DefaultAllocator(true, C.DEFAULT_BUFFER_SEGMENT_SIZE),
+                minBufferMs,
+                maxBufferMs,
+                4_000,
+                8_000,
+                C.LENGTH_UNSET,
+                false,
+                0,
+                false);
+        this.seekBufferMs = Math.max(1_000L, seekBufferMs);
+    }
+
+    void onSeekRequested(long targetPositionMs) {
+        long generation = seekGeneration.incrementAndGet();
+        latestSeekTargetPositionMs = targetPositionMs;
+        latestSeekStartedAtRealtimeMs = SystemClock.elapsedRealtime();
+        readyLoggedGeneration = -1L;
+        seekOverrideUntilRealtimeMs = latestSeekStartedAtRealtimeMs + SEEK_OVERRIDE_WINDOW_MS;
+        HlsDiagnostics.log("SEEK_WINDOW_STARTED generation=" + generation
+                + " targetPositionMs=" + targetPositionMs
+                + " overrideMs=" + SEEK_OVERRIDE_WINDOW_MS);
+    }
+
+    void onSeekRequested() {
+        onSeekRequested(C.TIME_UNSET);
+    }
+
+    long getSeekGeneration() {
+        return seekGeneration.get();
+    }
+
+    long getSeekTargetPositionMs() {
+        return latestSeekTargetPositionMs;
+    }
+
+    long getSeekElapsedRealtimeMs() {
+        long startedAt = latestSeekStartedAtRealtimeMs;
+        return startedAt == C.TIME_UNSET
+                ? C.TIME_UNSET : Math.max(0L, SystemClock.elapsedRealtime() - startedAt);
+    }
+
+    boolean isSeekOverrideActive() {
+        return seekOverrideUntilRealtimeMs > SystemClock.elapsedRealtime();
+    }
+
+    void onPlaybackReady(long actualPositionMs) {
+        long generation = seekGeneration.get();
+        long startedAt = latestSeekStartedAtRealtimeMs;
+        if (startedAt == C.TIME_UNSET || readyLoggedGeneration == generation) return;
+        readyLoggedGeneration = generation;
+        HlsDiagnostics.log("SEEK_PLAYBACK_READY generation=" + generation
+                + " targetPositionMs=" + latestSeekTargetPositionMs
+                + " actualPositionMs=" + actualPositionMs
+                + " elapsedMs=" + Math.max(0L, SystemClock.elapsedRealtime() - startedAt));
+    }
+
+    void onPlaybackStarted(long actualPositionMs) {
+        long generation = seekGeneration.get();
+        long startedAt = latestSeekStartedAtRealtimeMs;
+        if (startedAt != C.TIME_UNSET) {
+            HlsDiagnostics.log("SEEK_PLAYBACK_RESUMED generation=" + generation
+                    + " targetPositionMs=" + latestSeekTargetPositionMs
+                    + " actualPositionMs=" + actualPositionMs
+                    + " elapsedMs=" + Math.max(0L, SystemClock.elapsedRealtime() - startedAt));
+        }
+        seekOverrideUntilRealtimeMs = C.TIME_UNSET;
+        latestSeekStartedAtRealtimeMs = C.TIME_UNSET;
+        latestSeekTargetPositionMs = C.TIME_UNSET;
+    }
+
+    @Override
+    public boolean shouldStartPlayback(LoadControl.Parameters parameters) {
+        if (parameters.playWhenReady && isSeekOverrideActive()) {
+            long bufferedPlayoutUs = Util.getPlayoutDurationForMediaDuration(
+                    parameters.bufferedDurationUs, parameters.playbackSpeed);
+            long requiredBufferUs = seekBufferMs * 1_000L;
+            if (parameters.targetLiveOffsetUs != C.TIME_UNSET) {
+                requiredBufferUs = Math.min(requiredBufferUs, parameters.targetLiveOffsetUs / 2);
+            }
+            if (bufferedPlayoutUs >= requiredBufferUs) {
+                return true;
+            }
+        }
+        return super.shouldStartPlayback(parameters);
+    }
+}
