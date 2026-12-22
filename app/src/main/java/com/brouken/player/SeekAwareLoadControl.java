@@ -30,7 +30,7 @@ final class SeekAwareLoadControl extends DefaultLoadControl {
 
     // Keep the original constructor and exact catch-up values unchanged.
     SeekAwareLoadControl() {
-        this(75_000L, 150_000L, SEEK_BUFFER_MS);
+        this(75_000, 150_000, SEEK_BUFFER_MS);
     }
 
     // Live HLS uses a separate, smaller buffer reserve from catch-up.
