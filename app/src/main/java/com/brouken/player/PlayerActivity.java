@@ -1316,6 +1316,7 @@ public class PlayerActivity extends Activity {
                             isLikelyCatchupUrl(), isLikelyStalkerHlsUrl());
             String mediaPath = mPrefs.mediaUri.getPath();
             boolean isHlsSource = isLikelyStalkerHlsUrl()
+                    || isLikelyLiveHlsUrl()
                     || MimeTypes.APPLICATION_M3U8.equals(mPrefs.mediaType)
                     || (mediaPath != null && mediaPath.toLowerCase(Locale.ROOT).endsWith(".m3u8"));
             if (isHlsSource) {
@@ -1634,6 +1635,10 @@ public class PlayerActivity extends Activity {
      * Keep live-only tuning away from catch-up and ordinary VOD HLS.
      * Recognize common Xtream live.php /live/ URLs and Stalker ITV streams.
      */
+    /**
+     * Keep live-only tuning away from catch-up and ordinary VOD HLS.
+     * Recognize Xtream live.php /live/ HLS URLs and Stalker ITV streams.
+     */
     private boolean isLikelyLiveHlsUrl() {
         if (mPrefs == null || mPrefs.mediaUri == null
                 || !Utils.isSupportedNetworkUri(mPrefs.mediaUri)
@@ -1645,6 +1650,20 @@ public class PlayerActivity extends Activity {
         String path = uri.getPath() == null ? "" : uri.getPath().toLowerCase(Locale.ROOT);
         String type = uri.getQueryParameter("type");
         String action = uri.getQueryParameter("action");
+        boolean hlsIndicator = MimeTypes.APPLICATION_M3U8.equals(mPrefs.mediaType)
+                || path.endsWith(".m3u8")
+                || "m3u8".equalsIgnoreCase(uri.getQueryParameter("extension"))
+                || "m3u8".equalsIgnoreCase(uri.getQueryParameter("output"));
+        boolean stalkerItv = "itv".equalsIgnoreCase(type)
+                || (path.contains("stalker_portal")
+                    && ("create_link".equalsIgnoreCase(action)
+                        || uri.getQueryParameter("mac") != null
+                        || uri.getQueryParameter("stb") != null));
+
+        // Do not classify a normal /live/... .ts stream as HLS.
+        if (!hlsIndicator && !stalkerItv) {
+            return false;
+        }
 
         if (path.contains("/live/") || path.endsWith("/live.php")
                 || path.endsWith("/play/live.php") || path.endsWith("/live.m3u8")) {
@@ -1660,16 +1679,7 @@ public class PlayerActivity extends Activity {
         }
 
         // Stalker live channels use type=itv / action=create_link or a portal stream URL.
-        if ("itv".equalsIgnoreCase(type)) {
-            return true;
-        }
-        if (path.contains("stalker_portal")
-                && (uri.getQueryParameter("mac") != null
-                    || uri.getQueryParameter("stb") != null
-                    || "create_link".equalsIgnoreCase(action))) {
-            return true;
-        }
-        return false;
+        return stalkerItv;
     }
 
     private class PlayerListener implements Player.Listener {
