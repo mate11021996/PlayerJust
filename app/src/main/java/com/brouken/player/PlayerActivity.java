@@ -1363,10 +1363,33 @@ public class PlayerActivity extends Activity {
                 // Recognized live HLS gets a separate, cadence-aware background refresh.
                 // The live refresher validates the manifest and stops for VOD HLS.
                 // MPEG-TS is handled separately by live stream reconnect recovery.
+                CatchupHlsRecovery.LiveHlsRecoveryListener liveHlsRecoveryListener =
+                        liveHlsSource ? (serverHost, consecutiveTimeouts, latestMediaSequence) -> {
+                            CustomPlayerView targetPlayerView = playerView;
+                            if (targetPlayerView == null) return;
+                            targetPlayerView.post(() -> {
+                                if (isFinishing() || isDestroyed() || isLikelyCatchupUrl()
+                                        || !isLikelyLiveHlsUrl()) {
+                                    return;
+                                }
+                                HlsDiagnostics.log("LIVE_HLS_SMART_RECOVERY_TRIGGER host="
+                                        + serverHost
+                                        + " consecutiveTimeouts=" + consecutiveTimeouts
+                                        + " mediaSequence=" + latestMediaSequence);
+                                if (player != null && player.getPlaybackState() == Player.STATE_READY
+                                        && player.isPlaying()) {
+                                    HlsDiagnostics.log(
+                                            "LIVE_HLS_SMART_RECOVERY_SKIPPED reason=playback_still_active");
+                                    return;
+                                }
+                                recoverLiveStream();
+                            });
+                        } : null;
                 playerBuilder.setMediaSourceFactory(
                         CatchupHlsRecovery.createFactory(
                                 growingDataSourceFactory, true, catchupHlsSource,
-                                liveHlsSource, getActiveHlsSeekLoadControl()));
+                                liveHlsSource, getActiveHlsSeekLoadControl(),
+                                liveHlsRecoveryListener));
             } else {
                 boolean liveTransportStreamSource = isLikelyLiveTransportStreamUrl();
                 if (liveTransportStreamSource) {
@@ -2066,6 +2089,12 @@ public class PlayerActivity extends Activity {
         if (player == null || mPrefs == null || mPrefs.mediaUri == null || playerView == null
                 || isLikelyCatchupUrl() || isFinishing() || isDestroyed()) {
             return false;
+        }
+        // A timeout monitor and Media3 may report the same source failure close
+        // together. Keep only one delayed reopen active for the same incident.
+        if (liveStreamRecoveryPending) {
+            HlsDiagnostics.log("LIVE_STREAM_RECOVERY_ALREADY_PENDING");
+            return true;
         }
 
         final boolean shouldResume = player.getPlayWhenReady();
