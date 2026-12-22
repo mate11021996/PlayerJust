@@ -769,6 +769,12 @@ final class CatchupHlsRecovery {
             return latestPlaylistSnapshot;
         }
 
+        synchronized Uri getCurrentSegmentUri(long sequence) {
+            PlaylistSnapshot snapshot = latestPlaylistSnapshot;
+            if (snapshot == null || snapshot.endList || snapshot.vodPlaylist) return null;
+            return snapshot.segmentsBySequence.get(sequence);
+        }
+
         /**
          * A few IPTV catch-up portals expose the newest EVENT segment as a growing
          * file. Its HTTP Content-Length can describe only the bytes available at the
@@ -802,13 +808,19 @@ final class CatchupHlsRecovery {
                 return false;
             }
             Uri listedUri = snapshot.segmentsBySequence.get(sequence);
-            if (listedUri == null || !listedUri.equals(segmentUri)) {
-                HlsDiagnostics.log("CATCHUP_GROWING_SEGMENT_NOT_TAIL reason=segment_uri_mismatch"
+            if (listedUri == null) {
+                HlsDiagnostics.log("CATCHUP_GROWING_SEGMENT_NOT_TAIL reason=sequence_missing"
                         + " sequence=" + sequence
-                        + " listedUri=" + safeUri(listedUri)
-                        + " requestedUri=" + safeUri(segmentUri)
                         + " playlistVersion=" + snapshot.version);
                 return false;
+            }
+            // Some catch-up portals rotate the URL/token on playlist refresh. The
+            // stable identity is the HLS media sequence, not its temporary URL.
+            if (segmentUri != null && !listedUri.equals(segmentUri)) {
+                HlsDiagnostics.log("CATCHUP_GROWING_SEGMENT_URL_ROTATED sequence="
+                        + sequence + " requestedUri=" + safeUri(segmentUri)
+                        + " currentUri=" + safeUri(listedUri)
+                        + " playlistVersion=" + snapshot.version);
             }
             long lastSequence = Long.MIN_VALUE;
             for (Long candidate : snapshot.segmentsBySequence.keySet()) {
@@ -1022,7 +1034,8 @@ final class CatchupHlsRecovery {
         synchronized SegmentReplacement awaitUpdatedSegment(Uri playlistUri, long sequence, Uri failedUri,
                                                               long previousVersion, long timeoutMs,
                                                               SeekAwareLoadControl seekState,
-                                                              long requestSeekGeneration)
+                                                              long requestSeekGeneration,
+                                                              boolean allowNextSequence)
                 throws IOException {
             long deadline = android.os.SystemClock.elapsedRealtime() + timeoutMs;
             long nextRefreshMs = 0L;
@@ -1047,19 +1060,28 @@ final class CatchupHlsRecovery {
                         return new SegmentReplacement(sequence, updatedUri);
                     }
 
-                    // The server still advertises the failed URI, or has already removed
-                    // that sequence. Continue from the next segment present in the refreshed
-                    // playlist instead of requesting the same known-bad URL again.
-                    for (Map.Entry<Long, Uri> entry : snapshot.segmentsBySequence.entrySet()) {
-                        if (entry.getKey() > sequence) {
-                            Log.w(TAG, "Skipping unavailable segment sequence " + sequence
-                                    + " and continuing with sequence " + entry.getKey()
-                                    + ": " + entry.getValue());
-                            return new SegmentReplacement(entry.getKey(), entry.getValue());
+                    // Ordinary segment recovery may skip an unavailable segment. A
+                    // growing-tail Range request must never skip: it can only resume the
+                    // same HLS sequence after its URL/token has been renewed.
+                    if (allowNextSequence) {
+                        for (Map.Entry<Long, Uri> entry : snapshot.segmentsBySequence.entrySet()) {
+                            if (entry.getKey() > sequence) {
+                                Log.w(TAG, "Skipping unavailable segment sequence " + sequence
+                                        + " and continuing with sequence " + entry.getKey()
+                                        + ": " + entry.getValue());
+                                return new SegmentReplacement(entry.getKey(), entry.getValue());
+                            }
                         }
+                        Log.w(TAG, "Refreshed playlist has no segment after failed sequence " + sequence);
+                        return null;
                     }
-                    Log.w(TAG, "Refreshed playlist has no segment after failed sequence " + sequence);
-                    return null;
+                    if (updatedUri == null) {
+                        Log.w(TAG, "Growing catch-up sequence " + sequence
+                                + " is no longer present in the refreshed playlist");
+                        return null;
+                    }
+                    HlsDiagnostics.log("CATCHUP_GROWING_SEGMENT_URL_STILL_UNCHANGED sequence="
+                            + sequence + " playlistVersion=" + snapshot.version);
                 }
 
                 long now = android.os.SystemClock.elapsedRealtime();
@@ -1517,7 +1539,8 @@ final class CatchupHlsRecovery {
             int expiredRetryIndex = 0;
             int timeoutPlaylistRefreshAttempts = 0;
             Uri playlistUri = controller.activePlaylistUri;
-            Long segmentSequence = controller.findSequenceForSegment(currentSpec.uri);
+            Long segmentSequence = requestedSegmentSequence != null
+                    ? requestedSegmentSequence : controller.findSequenceForSegment(currentSpec.uri);
 
             while (true) {
                 throwIfSuperseded();
@@ -1553,6 +1576,29 @@ final class CatchupHlsRecovery {
                         // Replacing a segment after bytes have already been passed to the
                         // extractor would splice two different segments together.
                         if (bytesRead > 0L) {
+                            // Once a growing tail has delivered bytes, a rotated URL may
+                            // return 404 on the next Range request. Renew the URL for the
+                            // same sequence; never splice in the following segment.
+                            if (dataType == C.DATA_TYPE_MEDIA && catchupGrowingTailActive
+                                    && segmentSequence != null && playlistUri != null) {
+                                Uri failedUri = currentSpec.uri;
+                                long previousVersion = controller.getPlaylistVersion(playlistUri);
+                                long waitMs = RETRY_DELAYS_MS[expiredRetryIndex++];
+                                closeQuietly(upstream);
+                                RecoveryController.SegmentReplacement replacement =
+                                        controller.awaitUpdatedSegment(playlistUri, segmentSequence,
+                                                failedUri, previousVersion, Math.max(2500L, waitMs),
+                                                seekState, requestSeekGeneration, false);
+                                if (replacement != null && replacement.sequence == segmentSequence) {
+                                    currentSpec = currentSpec.buildUpon().setUri(replacement.uri).build();
+                                    segmentBaseSpec = segmentBaseSpec.buildUpon()
+                                            .setUri(replacement.uri).build();
+                                    HlsDiagnostics.log("CATCHUP_GROWING_SEGMENT_404_RETRY sequence="
+                                            + segmentSequence + " bytesRead=" + bytesRead
+                                            + " refreshedUri=" + safeUri(replacement.uri));
+                                    continue;
+                                }
+                            }
                             controller.recordCatchupTransportFailure(error, "OPEN_PARTIAL");
                             throw error;
                         }
@@ -1568,7 +1614,7 @@ final class CatchupHlsRecovery {
                         if (segmentSequence != null && playlistUri != null) {
                             RecoveryController.SegmentReplacement replacement = controller.awaitUpdatedSegment(
                                     playlistUri, segmentSequence, failedUri, previousVersion,
-                                    Math.max(2500L, waitMs), seekState, requestSeekGeneration);
+                                    Math.max(2500L, waitMs), seekState, requestSeekGeneration, true);
                             if (replacement != null) {                                currentSpec = currentSpec.buildUpon().setUri(replacement.uri).build();
                                 segmentBaseSpec = segmentBaseSpec.buildUpon()
                                         .setUri(replacement.uri)
@@ -1609,7 +1655,7 @@ final class CatchupHlsRecovery {
                         RecoveryController.SegmentReplacement replacement =
                                 controller.awaitUpdatedSegment(playlistUri, segmentSequence,
                                         currentSpec.uri, previousVersion, 2500L,
-                                        seekState, requestSeekGeneration);
+                                        seekState, requestSeekGeneration, true);
                         if (replacement != null) {
                             currentSpec = currentSpec.buildUpon().setUri(replacement.uri).build();
                             segmentBaseSpec = segmentBaseSpec.buildUpon()
@@ -1662,6 +1708,18 @@ final class CatchupHlsRecovery {
          * that segment remains the playlist tail. When the next segment appears,
          * make one final range request and then let Media3 finish this chunk.
          */
+        private void refreshGrowingCatchupSegmentUri(long sequence) {
+            Uri refreshedUri = controller.getCurrentSegmentUri(sequence);
+            if (refreshedUri != null && !refreshedUri.equals(segmentBaseSpec.uri)) {
+                HlsDiagnostics.log("CATCHUP_GROWING_SEGMENT_URL_REFRESHED sequence="
+                        + sequence + " bytesRead=" + bytesRead
+                        + " playlistVersion=" + controller.getPlaylistVersion(controller.activePlaylistUri));
+                // Keep the byte offset while using the latest portal-issued URL/token
+                // for this exact HLS sequence on the next Range request.
+                segmentBaseSpec = segmentBaseSpec.buildUpon().setUri(refreshedUri).build();
+            }
+        }
+
         private boolean continueGrowingCatchupTail() throws IOException {
             if (dataType != C.DATA_TYPE_MEDIA || segmentBaseSpec == null) return false;
             Long sequence = requestedSegmentSequence != null
@@ -1670,6 +1728,7 @@ final class CatchupHlsRecovery {
             if (sequence == null) return false;
 
             while (true) {
+                refreshGrowingCatchupSegmentUri(sequence);
                 boolean isLastSegment = controller.isGrowingCatchupLastSegment(
                         segmentBaseSpec.uri, sequence);
                 if (isLastSegment) {
@@ -1690,6 +1749,9 @@ final class CatchupHlsRecovery {
                 sleepForRetryIfCurrent(isLastSegment ? 2_000L : 250L,
                         "growing catch-up HLS segment");
                 throwIfSuperseded();
+                // The portal may rotate the token while we are waiting. Resolve the
+                // same media sequence again immediately before opening the byte range.
+                refreshGrowingCatchupSegmentUri(sequence);
                 boolean stillLastSegment = controller.isGrowingCatchupLastSegment(
                         segmentBaseSpec.uri, sequence);
                 if (!stillLastSegment) catchupGrowingTailFinalProbeDone = true;
