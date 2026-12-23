@@ -351,6 +351,11 @@ final class CatchupHlsRecovery {
         // already in flight be matched to its newly tokenized URL by media sequence.
         private final LinkedHashMap<String, Long> segmentSequenceHistory = new LinkedHashMap<>();
         private static final int MAX_SEGMENT_SEQUENCE_HISTORY = 512;
+        private static final int CATCHUP_SEGMENT_CACHE_MAX_BYTES = 12 * 1024 * 1024;
+        // A single completed catch-up TS segment can be reused by a later seek.
+        // This cache issues no extra network requests and is capped at 12 MiB.
+        private long cachedCatchupSegmentSequence = C.TIME_UNSET;
+        private byte[] cachedCatchupSegmentBytes;
 
         private static final class PlaylistSnapshot {
             final long version;
@@ -810,6 +815,31 @@ final class CatchupHlsRecovery {
             PlaylistSnapshot snapshot = latestPlaylistSnapshot;
             if (snapshot == null || snapshot.endList || snapshot.vodPlaylist) return null;
             return snapshot.segmentsBySequence.get(sequence);
+        }
+
+        synchronized boolean isCatchupHlsPlayback() {
+            return enableCatchupOutagePortalRefresh;
+        }
+
+        synchronized byte[] getCachedCatchupSegment(long sequence) {
+            if (!enableCatchupOutagePortalRefresh || sequence == C.TIME_UNSET
+                    || sequence != cachedCatchupSegmentSequence) {
+                return null;
+            }
+            return cachedCatchupSegmentBytes;
+        }
+
+        synchronized void cacheCatchupSegment(long sequence, byte[] bytes) {
+            if (!enableCatchupOutagePortalRefresh || sequence == C.TIME_UNSET
+                    || bytes == null || bytes.length == 0
+                    || bytes.length > CATCHUP_SEGMENT_CACHE_MAX_BYTES) {
+                return;
+            }
+            cachedCatchupSegmentSequence = sequence;
+            cachedCatchupSegmentBytes = bytes;
+            HlsDiagnostics.log("CATCHUP_SEGMENT_CACHE_STORED sequence=" + sequence
+                    + " bytes=" + bytes.length + " maxBytes="
+                    + CATCHUP_SEGMENT_CACHE_MAX_BYTES + " entries=1");
         }
 
         /**
@@ -1505,6 +1535,12 @@ final class CatchupHlsRecovery {
         private Long requestedSegmentSequence;
         private boolean catchupGrowingTailActive;
         private boolean catchupGrowingTailFinalProbeDone;
+        private byte[] cachedReadBytes;
+        private int cachedReadPosition;
+        private int cachedReadLimit;
+        private boolean servingCachedSegment;
+        private ByteArrayOutputStream catchupSegmentCapture;
+        private Long catchupSegmentCaptureSequence;
 
         SegmentRetryDataSource(DataSource upstream, RecoveryController controller, int dataType,
                                 SeekAwareLoadControl seekState) {
@@ -1578,6 +1614,12 @@ final class CatchupHlsRecovery {
             requestedSegmentSequence = controller.findSequenceForSegment(dataSpec.uri);
             catchupGrowingTailActive = false;
             catchupGrowingTailFinalProbeDone = false;
+            cachedReadBytes = null;
+            cachedReadPosition = 0;
+            cachedReadLimit = 0;
+            servingCachedSegment = false;
+            catchupSegmentCapture = null;
+            catchupSegmentCaptureSequence = null;
             Long requestedSequence = requestedSegmentSequence;
             long seekElapsedMs = seekState == null ? C.TIME_UNSET : seekState.getSeekElapsedRealtimeMs();
             HlsDiagnostics.log("SEGMENT_REQUEST dataType=" + dataType + " uri=" + safeUri(dataSpec.uri)
@@ -1596,6 +1638,30 @@ final class CatchupHlsRecovery {
                         + " targetPositionMs=" + targetPositionMs
                         + " seekElapsedMs=" + seekElapsedMs
                         + " selector=Media3_HLS");
+            }
+
+            // Reuse a fully downloaded catch-up segment when Media3 later seeks back
+            // into that same HLS sequence. Only one segment is retained in RAM.
+            if (dataType == C.DATA_TYPE_MEDIA && requestedSegmentSequence != null
+                    && controller.isCatchupHlsPlayback()) {
+                byte[] cached = controller.getCachedCatchupSegment(requestedSegmentSequence);
+                if (cached != null && dataSpec.position >= 0L
+                        && dataSpec.position < cached.length) {
+                    long requestedEnd = dataSpec.length == C.LENGTH_UNSET
+                            ? cached.length
+                            : Math.min((long) cached.length, dataSpec.position + dataSpec.length);
+                    cachedReadBytes = cached;
+                    cachedReadPosition = (int) dataSpec.position;
+                    cachedReadLimit = (int) requestedEnd;
+                    servingCachedSegment = cachedReadLimit > cachedReadPosition;
+                    if (servingCachedSegment) {
+                        expectedLength = cachedReadLimit - cachedReadPosition;
+                        HlsDiagnostics.log("CATCHUP_SEGMENT_CACHE_HIT sequence="
+                                + requestedSegmentSequence + " position=" + dataSpec.position
+                                + " bytes=" + expectedLength);
+                        return expectedLength;
+                    }
+                }
             }
             return openWithRecovery(dataSpec);
         }
@@ -1617,6 +1683,7 @@ final class CatchupHlsRecovery {
                     long length = upstream.open(currentSpec);
                     throwIfSuperseded();
                     expectedLength = length == C.LENGTH_UNSET ? C.LENGTH_UNSET : bytesRead + length;
+                    prepareCatchupSegmentCapture(currentSpec, length, segmentSequence);
                     if (dataType == C.DATA_TYPE_MEDIA) {
                         controller.noteLiveHlsSegmentOpened(currentSpec.uri, upstream.getUri());
                     }
@@ -1795,6 +1862,39 @@ final class CatchupHlsRecovery {
             return failedSpec.buildUpon().setUri(refreshedUri).build();
         }
 
+        private void prepareCatchupSegmentCapture(DataSpec currentSpec, long openedLength,
+                                                  Long sequence) {
+            if (!controller.isCatchupHlsPlayback() || dataType != C.DATA_TYPE_MEDIA
+                    || sequence == null || currentSpec == null) {
+                return;
+            }
+            if (catchupSegmentCapture != null) {
+                if (catchupSegmentCaptureSequence != null
+                        && catchupSegmentCaptureSequence.equals(sequence)
+                        && currentSpec.position == bytesRead) {
+                    return;
+                }
+                catchupSegmentCapture = null;
+                catchupSegmentCaptureSequence = null;
+            }
+            if (bytesRead != 0L || currentSpec.position != 0L) return;
+            int initialCapacity = openedLength > 0L
+                    ? (int) Math.min(openedLength, 64L * 1024L) : 8192;
+            catchupSegmentCapture = new ByteArrayOutputStream(initialCapacity);
+            catchupSegmentCaptureSequence = sequence;
+        }
+
+        private void finishCatchupSegmentCapture() {
+            if (catchupSegmentCapture == null || catchupSegmentCaptureSequence == null) return;
+            byte[] completeSegment = catchupSegmentCapture.toByteArray();
+            if (completeSegment.length == bytesRead
+                    && completeSegment.length <= 12 * 1024 * 1024) {
+                controller.cacheCatchupSegment(catchupSegmentCaptureSequence, completeSegment);
+            }
+            catchupSegmentCapture = null;
+            catchupSegmentCaptureSequence = null;
+        }
+
         private void retryRead(IOException error) throws IOException {
             throwIfSuperseded();
             HlsDiagnostics.log("SEGMENT_READ_ERROR uri="
@@ -1931,12 +2031,35 @@ final class CatchupHlsRecovery {
 
         @Override
         public int read(byte[] buffer, int offset, int length) throws IOException {
+            if (servingCachedSegment) {
+                if (cachedReadPosition >= cachedReadLimit) return C.RESULT_END_OF_INPUT;
+                int count = Math.min(length, cachedReadLimit - cachedReadPosition);
+                System.arraycopy(cachedReadBytes, cachedReadPosition, buffer, offset, count);
+                cachedReadPosition += count;
+                bytesRead += count;
+                if (cachedReadPosition >= cachedReadLimit && !completionLogged) {
+                    completionLogged = true;
+                    HlsDiagnostics.log("CATCHUP_SEGMENT_CACHE_READ_COMPLETE sequence="
+                            + requestedSegmentSequence + " bytesRead=" + bytesRead);
+                }
+                return count;
+            }
             while (true) {
                 throwIfSuperseded();
                 try {
                     int count = upstream.read(buffer, offset, length);
                     throwIfSuperseded();
                     if (count > 0) {
+                        if (catchupSegmentCapture != null) {
+                            if (catchupSegmentCapture.size() == bytesRead
+                                    && catchupSegmentCapture.size() + count
+                                            <= 12 * 1024 * 1024) {
+                                catchupSegmentCapture.write(buffer, offset, count);
+                            } else {
+                                catchupSegmentCapture = null;
+                                catchupSegmentCaptureSequence = null;
+                            }
+                        }
                         bytesRead += count;
                     } else if (count == C.RESULT_END_OF_INPUT) {
                         if (expectedLength != C.LENGTH_UNSET && bytesRead < expectedLength) {
@@ -1947,6 +2070,7 @@ final class CatchupHlsRecovery {
                         if (continueGrowingCatchupTail()) {
                             continue;
                         }
+                        finishCatchupSegmentCapture();
                         if (!completionLogged) {
                             completionLogged = true;
                             if (dataType == C.DATA_TYPE_MEDIA) {
@@ -1973,12 +2097,13 @@ final class CatchupHlsRecovery {
 
         @Override
         public Uri getUri() {
-            return upstream.getUri();
+            return servingCachedSegment ? segmentBaseSpec.uri : upstream.getUri();
         }
 
         @Override
         public Map<String, List<String>> getResponseHeaders() {
-            return upstream.getResponseHeaders();
+            return servingCachedSegment ? java.util.Collections.emptyMap()
+                    : upstream.getResponseHeaders();
         }
 
         @Override
@@ -2002,6 +2127,12 @@ final class CatchupHlsRecovery {
             requestedSegmentSequence = null;
             catchupGrowingTailActive = false;
             catchupGrowingTailFinalProbeDone = false;
+            cachedReadBytes = null;
+            cachedReadPosition = 0;
+            cachedReadLimit = 0;
+            servingCachedSegment = false;
+            catchupSegmentCapture = null;
+            catchupSegmentCaptureSequence = null;
             upstream.close();
         }
     }
