@@ -1342,12 +1342,10 @@ public class PlayerActivity extends Activity {
                             isLikelyCatchupUrl(), isLikelyStalkerHlsUrl());
             String mediaPath = mPrefs.mediaUri.getPath();
             boolean isHlsSource = isLikelyStalkerHlsUrl()
-                    || isLikelyLiveHlsUrl()
                     || MimeTypes.APPLICATION_M3U8.equals(mPrefs.mediaType)
                     || (mediaPath != null && mediaPath.toLowerCase(Locale.ROOT).endsWith(".m3u8"));
             if (isHlsSource) {
                 boolean catchupHlsSource = isLikelyCatchupUrl();
-                boolean liveHlsSource = !catchupHlsSource && isLikelyLiveHlsUrl();
                 catchupHlsPlayback = catchupHlsSource;
                 playerView.setKeepContentOnPlayerReset(catchupHlsPlayback);
                 // Hide the center buffering spinner for catch-up HLS.
@@ -1360,28 +1358,15 @@ public class PlayerActivity extends Activity {
                     // Keep the proven catch-up reserve and seek-start threshold unchanged.
                     catchupSeekLoadControl = new SeekAwareLoadControl();
                     playerBuilder.setLoadControl(catchupSeekLoadControl);
-                } else if (liveHlsSource) {
-                    // Live HLS gets its own moderate reserve. Startup and rebuffer
-                    // thresholds remain 4s/8s; only a post-seek start can use 2s.
-                    // This is separate from the larger catch-up buffer and its 1s seek.
-                    liveHlsSeekLoadControl = new SeekAwareLoadControl(
-                            20_000, 30_000, 2_000L);
-                    playerBuilder.setLoadControl(liveHlsSeekLoadControl);
-                    HlsDiagnostics.log("LIVE_HLS_CONFIG enabled=true minBufferMs=20000"
-                            + " maxBufferMs=30000 startupBufferMs=4000"
-                            + " rebufferMs=8000 seekBufferMs=2000"
-                            + " backgroundPlaylistRefresh=true");
                 }
 
-                // Segment recovery remains available to every network HLS stream.
-                // Catch-up keeps its existing playlist normalization and 3.5s refresh.
-                // Recognized live HLS gets a separate, cadence-aware background refresh.
-                // The live refresher validates the manifest and stops for VOD HLS.
-                // MPEG-TS is handled separately by live stream reconnect recovery.
+                // Keep HLS segment recovery for network HLS streams.
+                // As in Build 287, only catch-up uses the background portal refresh;
+                // live playlists are reloaded by Media3's normal HLS playlist tracker.
                 playerBuilder.setMediaSourceFactory(
                         CatchupHlsRecovery.createFactory(
                                 growingDataSourceFactory, true, catchupHlsSource,
-                                liveHlsSource, getActiveHlsSeekLoadControl()));
+                                false, getActiveHlsSeekLoadControl()));
             } else {
                 playerBuilder.setMediaSourceFactory(new DefaultMediaSourceFactory(
                         growingDataSourceFactory, extractorsFactory));
