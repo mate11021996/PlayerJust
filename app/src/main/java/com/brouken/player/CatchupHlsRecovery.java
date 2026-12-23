@@ -2032,6 +2032,7 @@ final class CatchupHlsRecovery {
         @Override
         public int read(byte[] buffer, int offset, int length) throws IOException {
             if (servingCachedSegment) {
+                throwIfSuperseded();
                 if (cachedReadPosition >= cachedReadLimit) return C.RESULT_END_OF_INPUT;
                 int count = Math.min(length, cachedReadLimit - cachedReadPosition);
                 System.arraycopy(cachedReadBytes, cachedReadPosition, buffer, offset, count);
