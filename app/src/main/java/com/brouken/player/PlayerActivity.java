@@ -156,21 +156,31 @@ public class PlayerActivity extends Activity {
     private boolean catchupRecoveryPending;
     private Runnable catchupStallWatchdogRunnable;
 
-    // Accumulate rapid +/-10-second key presses into one exact seek.
+    // Merge rapid +/-10-second presses and all key-repeat events from a held key
+    // into one seek issued after release. The 180ms window still merges separate taps.
     private static final long KEY_SEEK_DEBOUNCE_MS = 180L;
+    private static final long CATCHUP_KEY_SEEK_SYNC_TOLERANCE_US = 1_500_000L;
+    private boolean keySeekKeyHeld;
     private long pendingKeySeekPosition = C.TIME_UNSET;
     private final Runnable applyPendingKeySeek = () -> {
+        if (keySeekKeyHeld) return;
         final long target = pendingKeySeekPosition;
         pendingKeySeekPosition = C.TIME_UNSET;
         if (player != null && target != C.TIME_UNSET) {
             long before = player.getCurrentPosition();
+            SeekParameters seekParameters = catchupHlsPlayback
+                    ? new SeekParameters(CATCHUP_KEY_SEEK_SYNC_TOLERANCE_US,
+                            CATCHUP_KEY_SEEK_SYNC_TOLERANCE_US)
+                    : SeekParameters.EXACT;
+            String seekMode = catchupHlsPlayback
+                    ? "BOUNDED_CLOSEST_SYNC_1500MS" : "EXACT";
             HlsDiagnostics.log("SEEK_APPLIED targetMs=" + target + " beforeMs=" + before
-                    + " deltaMs=" + (target - before) + " parameters=EXACT");
+                    + " deltaMs=" + (target - before) + " parameters=" + seekMode);
             SeekAwareLoadControl activeSeekLoadControl = getActiveHlsSeekLoadControl();
             if (activeSeekLoadControl != null) {
                 activeSeekLoadControl.onSeekRequested(target);
             }
-            player.setSeekParameters(SeekParameters.EXACT);
+            player.setSeekParameters(seekParameters);
             player.seekTo(target);
         }
     };
@@ -913,6 +923,8 @@ public class PlayerActivity extends Activity {
                     if (player == null)
                         break;
                     playerView.removeCallbacks(playerView.textClearRunnable);
+                    keySeekKeyHeld = true;
+                    playerView.removeCallbacks(applyPendingKeySeek);
                     long pos = pendingKeySeekPosition != C.TIME_UNSET
                             ? pendingKeySeekPosition : player.getCurrentPosition();
                     if (playerView.keySeekStart == -1) {
@@ -923,8 +935,6 @@ public class PlayerActivity extends Activity {
                     HlsDiagnostics.log("SEEK_QUEUED direction=BACK targetMs=" + seekTo
                             + " currentMs=" + player.getCurrentPosition());
                     pendingKeySeekPosition = seekTo;
-                    playerView.removeCallbacks(applyPendingKeySeek);
-                    playerView.postDelayed(applyPendingKeySeek, KEY_SEEK_DEBOUNCE_MS);
                     final String message = Utils.formatMilisSign(seekTo - playerView.keySeekStart) + "\n" + Utils.formatMilis(seekTo);
                     playerView.setCustomErrorMessage(message);
                     return true;
@@ -937,6 +947,8 @@ public class PlayerActivity extends Activity {
                     if (player == null)
                         break;
                     playerView.removeCallbacks(playerView.textClearRunnable);
+                    keySeekKeyHeld = true;
+                    playerView.removeCallbacks(applyPendingKeySeek);
                     long pos = pendingKeySeekPosition != C.TIME_UNSET
                             ? pendingKeySeekPosition : player.getCurrentPosition();
                     if (playerView.keySeekStart == -1) {
@@ -950,8 +962,6 @@ public class PlayerActivity extends Activity {
                     HlsDiagnostics.log("SEEK_QUEUED direction=FORWARD targetMs=" + seekTo
                             + " currentMs=" + player.getCurrentPosition());
                     pendingKeySeekPosition = seekTo;
-                    playerView.removeCallbacks(applyPendingKeySeek);
-                    playerView.postDelayed(applyPendingKeySeek, KEY_SEEK_DEBOUNCE_MS);
                     final String message = Utils.formatMilisSign(seekTo - playerView.keySeekStart) + "\n" + Utils.formatMilis(seekTo);
                     playerView.setCustomErrorMessage(message);
                     return true;
@@ -992,6 +1002,11 @@ public class PlayerActivity extends Activity {
             case KeyEvent.KEYCODE_DPAD_RIGHT:
             case KeyEvent.KEYCODE_BUTTON_R2:
             case KeyEvent.KEYCODE_MEDIA_FAST_FORWARD:
+                keySeekKeyHeld = false;
+                if (pendingKeySeekPosition != C.TIME_UNSET) {
+                    playerView.removeCallbacks(applyPendingKeySeek);
+                    playerView.postDelayed(applyPendingKeySeek, KEY_SEEK_DEBOUNCE_MS);
+                }
                 if (!isScrubbing) {
                     playerView.postDelayed(playerView.textClearRunnable, 1000);
                 }
