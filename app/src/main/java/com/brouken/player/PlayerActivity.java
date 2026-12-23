@@ -201,6 +201,7 @@ public class PlayerActivity extends Activity {
     private static final int REQUEST_CHOOSER_SUBTITLE_MEDIASTORE = 21;
     private static final int REQUEST_SETTINGS = 100;
     private static final int REQUEST_HLS_DIAGNOSTICS = 301;
+    private static final int REQUEST_CRASH_DIAGNOSTICS = 302;
     private static final int REQUEST_SYSTEM_CAPTIONS = 200;
     public static final int CONTROLLER_TIMEOUT = 3500;
     private static final String ACTION_MEDIA_CONTROL = "media_control";
@@ -273,6 +274,7 @@ public class PlayerActivity extends Activity {
     @RequiresApi(api = Build.VERSION_CODES.O)
     @Override
     protected void onCreate(Bundle savedInstanceState) {
+        CrashDiagnostics.install(getApplicationContext());
         HlsDiagnostics.initialize(this);
         // Rotate ASAP, before super/inflating to avoid glitches with activity launch animation
         mPrefs = new Prefs(this);
@@ -632,7 +634,7 @@ public class PlayerActivity extends Activity {
         exoSettings.setOnLongClickListener(view -> {
             new AlertDialog.Builder(this)
                     .setTitle("PlayerJust test tools")
-                    .setItems(new String[] { "Settings", "Export HLS diagnostics" },
+                    .setItems(new String[] { "Settings", "Export HLS diagnostics", "Export crash report" },
                             (dialog, which) -> {
                                 if (which == 0) {
                                     Intent intent = new Intent(this, SettingsActivity.class);
@@ -641,8 +643,13 @@ public class PlayerActivity extends Activity {
                                     Intent intent = new Intent(Intent.ACTION_CREATE_DOCUMENT);
                                     intent.addCategory(Intent.CATEGORY_OPENABLE);
                                     intent.setType("text/plain");
-                                    intent.putExtra(Intent.EXTRA_TITLE, "PlayerJust-HLS-diagnostics.txt");
-                                    startActivityForResult(intent, REQUEST_HLS_DIAGNOSTICS);
+                                    if (which == 1) {
+                                        intent.putExtra(Intent.EXTRA_TITLE, "PlayerJust-HLS-diagnostics.txt");
+                                        startActivityForResult(intent, REQUEST_HLS_DIAGNOSTICS);
+                                    } else {
+                                        intent.putExtra(Intent.EXTRA_TITLE, "PlayerJust-crash-report.txt");
+                                        startActivityForResult(intent, REQUEST_CRASH_DIAGNOSTICS);
+                                    }
                                 }
                             }).show();
             return true;
@@ -1230,6 +1237,26 @@ public class PlayerActivity extends Activity {
                     Toast.makeText(this, "Export failed: " + error.getMessage(), Toast.LENGTH_LONG).show();
                 }
             }
+        } else if (requestCode == REQUEST_CRASH_DIAGNOSTICS) {
+            if (resultCode == RESULT_OK && data != null && data.getData() != null) {
+                try {
+                    File source = CrashDiagnostics.getLogFile(this);
+                    if (source == null || !source.exists()) {
+                        Toast.makeText(this, "No Java crash report captured", Toast.LENGTH_LONG).show();
+                    } else {
+                        try (java.io.FileInputStream input = new java.io.FileInputStream(source);
+                             OutputStream output = getContentResolver().openOutputStream(data.getData())) {
+                            if (output == null) throw new IOException("Cannot open selected destination");
+                            byte[] buffer = new byte[4096];
+                            int count;
+                            while ((count = input.read(buffer)) != -1) output.write(buffer, 0, count);
+                        }
+                        Toast.makeText(this, "Crash report exported", Toast.LENGTH_LONG).show();
+                    }
+                } catch (IOException error) {
+                    Toast.makeText(this, "Crash report export failed: " + error.getMessage(), Toast.LENGTH_LONG).show();
+                }
+            }
         } else if (requestCode == REQUEST_SETTINGS) {
             mPrefs.loadUserPreferences();
             updateSubtitleStyle(this);
@@ -1798,6 +1825,7 @@ public class PlayerActivity extends Activity {
 
         @Override
         public void onIsPlayingChanged(boolean isPlaying) {
+            if (playerView == null || isFinishing() || isDestroyed()) return;
             playerView.setKeepScreenOn(isPlaying);
             if (isPlaying && catchupHlsPlayback) {
                 catchupHasPlayed = true;
@@ -1862,6 +1890,8 @@ public class PlayerActivity extends Activity {
         @SuppressLint("SourceLockedOrientationActivity")
         @Override
         public void onPlaybackStateChanged(int state) {
+            // Ignore queued callbacks from a player that has already been released.
+            if (player == null || playerView == null || isFinishing() || isDestroyed()) return;
             final int previousState = lastPlaybackState;
             if (catchupHlsPlayback && player != null
                     && state == Player.STATE_BUFFERING
@@ -2024,6 +2054,8 @@ public class PlayerActivity extends Activity {
 
         @Override
         public void onPlayerError(PlaybackException error) {
+            if (error == null || player == null || playerView == null
+                    || isFinishing() || isDestroyed()) return;
             HlsDiagnostics.log("PLAYER_ERROR code=" + error.errorCode
                     + " details=" + CatchupHlsRecovery.describeHttpFailure(error));
             updateLoading(false);
