@@ -49,21 +49,14 @@ final class CatchupHlsRecovery {
     private static final long[] RETRY_DELAYS_MS = {150, 300, 600, 1000};
     private CatchupHlsRecovery() {}
 
-    interface LiveHlsRecoveryListener {
-        void onSegmentServerUnreachable(String serverHost, int consecutiveTimeouts,
-                                        long latestMediaSequence);
-    }
-
     static HlsMediaSource.Factory createFactory(
             GrowingHlsDataSource.Factory growingDataSourceFactory,
             boolean enable404Recovery,
             boolean enableBackgroundPlaylistRefresh,
             boolean enableLiveBackgroundPlaylistRefresh,
-            SeekAwareLoadControl seekState,
-            LiveHlsRecoveryListener liveHlsRecoveryListener) {
+            SeekAwareLoadControl seekState) {
         RecoveryController controller = new RecoveryController(
-                enableBackgroundPlaylistRefresh, enableLiveBackgroundPlaylistRefresh,
-                liveHlsRecoveryListener);
+                enableBackgroundPlaylistRefresh, enableLiveBackgroundPlaylistRefresh);
         controller.setPlaylistDataSourceFactory(growingDataSourceFactory);
 
         HlsDataSourceFactory hlsDataSourceFactory = dataType -> {
@@ -136,40 +129,7 @@ final class CatchupHlsRecovery {
     }
 
 
-    private static boolean isConnectionTimeout(IOException error) {
-        Throwable current = error;
-        while (current != null) {
-            if (current instanceof SocketTimeoutException) {
-                String message = current.getMessage();
-                if (message != null) {
-                    String lower = message.toLowerCase(java.util.Locale.ROOT);
-                    if (lower.contains("connect") || lower.contains("connection")) return true;
-                }
-            }
-            current = current.getCause();
-        }
-        return false;
-    }
 
-    private static String connectionTimeoutHost(IOException error, Uri fallbackUri) {
-        Throwable current = error;
-        java.util.regex.Pattern pattern = java.util.regex.Pattern
-                .compile("(?i)failed to connect to ([^/\\s]+)");
-        while (current != null) {
-            if (current instanceof SocketTimeoutException && current.getMessage() != null) {
-                java.util.regex.Matcher matcher = pattern.matcher(current.getMessage());
-                if (matcher.find()) {
-                    String host = matcher.group(1).trim();
-                    int colon = host.lastIndexOf(':');
-                    if (colon > 0 && host.indexOf(':') == colon) host = host.substring(0, colon);
-                    if (host.matches("[A-Za-z0-9._-]{1,253}")) return host;
-                }
-            }
-            current = current.getCause();
-        }
-        String host = fallbackUri == null ? null : fallbackUri.getHost();
-        return host != null && host.matches("[A-Za-z0-9._-]{1,253}") ? host : "unknown";
-    }
 
 
     private static boolean isIncompleteStreamRead(IOException error) {
@@ -288,32 +248,17 @@ final class CatchupHlsRecovery {
     private static final class RecoveryController {
         private static final long BACKGROUND_REFRESH_INTERVAL_MS = 3500L;
         private static final long BACKGROUND_REFRESH_INITIAL_DELAY_MS = 1500L;
-        // Two full connection timeouts are enough to identify a dead segment host
-        // when the HLS media playlist is still being fetched successfully.
-        private static final int LIVE_HLS_UNREACHABLE_THRESHOLD = 3;
-        private static final long LIVE_HLS_FAILURE_WINDOW_MS = 45_000L;
-        private static final long LIVE_HLS_PLAYLIST_FRESHNESS_MS = 15_000L;
 
         private final boolean enableBackgroundPlaylistRefresh;
         private final boolean enableLiveBackgroundPlaylistRefresh;
         private final boolean enableCatchupOutagePortalRefresh;
-        private final LiveHlsRecoveryListener liveHlsRecoveryListener;
         private volatile long liveBackgroundRefreshIntervalMs = 5_000L;
-        private volatile boolean liveHlsManifestConfirmed;
-        // During a Live HLS outage, poll the original portal more frequently so
-        // it can issue a renewed segment URL/token. Return to normal cadence after
-        // a complete media segment is received.
+        // Catch-up outage recovery polls the original portal while segment delivery is interrupted.
         // A tracker refresh can be ignored while Media3 already has a playlist
         // request in flight. Use a separate loader thread for a real portal GET.
         private volatile boolean catchupOutageRefreshActive;
         private boolean catchupPortalDirectRefreshInFlight;
         private volatile Runnable catchupOutagePortalRefreshRunnable;
-        private long liveSegmentTimeoutWindowStartedMs = C.TIME_UNSET;
-        private long liveSegmentTimeoutLastFailureMs = C.TIME_UNSET;
-        private long liveSegmentTimeoutBaselineSequence = C.TIME_UNSET;
-        private int liveSegmentTimeoutCount;
-        private String liveSegmentTimeoutHost;
-        private boolean liveSegmentTimeoutReported;
         private volatile BackgroundPlaylistRefreshRunnable backgroundRefreshRunnable;
         private volatile HlsPlaylistTracker tracker;
         private volatile Handler trackerHandler;
@@ -370,13 +315,11 @@ final class CatchupHlsRecovery {
         private long playlistVersion;
 
         RecoveryController(boolean enableBackgroundPlaylistRefresh,
-                           boolean enableLiveBackgroundPlaylistRefresh,
-                           LiveHlsRecoveryListener liveHlsRecoveryListener) {
+                           boolean enableLiveBackgroundPlaylistRefresh) {
             this.enableBackgroundPlaylistRefresh = enableBackgroundPlaylistRefresh;
             this.enableLiveBackgroundPlaylistRefresh = enableLiveBackgroundPlaylistRefresh;
             this.enableCatchupOutagePortalRefresh =
                     enableBackgroundPlaylistRefresh && !enableLiveBackgroundPlaylistRefresh;
-            this.liveHlsRecoveryListener = liveHlsRecoveryListener;
         }
 
         private long getBackgroundPlaylistRefreshIntervalMs() {
@@ -711,11 +654,6 @@ final class CatchupHlsRecovery {
             latestPlaylistSnapshotUri = uri;
             activePlaylistUri = uri;
             notifyAll();
-            if (enableLiveBackgroundPlaylistRefresh) {
-                // Smart reconnects are allowed only after a real, non-VOD live
-                // media playlist has been positively identified.
-                liveHlsManifestConfirmed = !endList && !vodPlaylist;
-            }
             if (enableLiveBackgroundPlaylistRefresh && !endList && !vodPlaylist) {
                 liveBackgroundRefreshIntervalMs = calculateLiveBackgroundRefreshIntervalMs(body);
             }
@@ -856,12 +794,6 @@ final class CatchupHlsRecovery {
             startCatchupOutagePortalRefresh();
         }
 
-        /**
-         * A live segment can be rejected after the playlist itself has refreshed
-         * successfully (for example 403 on a stale segment URL). Switch to the
-         * fast original-portal refresh path, but do not classify this as a dead
-         * segment host or force a full player restart.
-         */
         synchronized void noteLiveHlsSegmentCompleted(Uri segmentUri, Uri responseUri) {
             if (enableCatchupOutagePortalRefresh && catchupOutageRefreshActive) {
                 stopCatchupOutagePortalRefresh();
@@ -869,78 +801,7 @@ final class CatchupHlsRecovery {
             }
         }
 
-        void recordLiveHlsConnectionTimeout(Uri playlistUri, Uri segmentUri, IOException error) {
-            if (!enableLiveBackgroundPlaylistRefresh || !liveHlsManifestConfirmed
-                    || !isConnectionTimeout(error)) {
-                return;
-            }
 
-            final long now = android.os.SystemClock.elapsedRealtime();
-            final String serverHost = connectionTimeoutHost(error, segmentUri);
-            final boolean shouldNotify;
-            final int failureCount;
-            final long mediaSequence;
-            final boolean playlistFresh;
-            final boolean playlistAdvanced;
-            synchronized (this) {
-                PlaylistSnapshot snapshot = latestSnapshotFor(playlistUri);
-                if (snapshot == null) return;
-                mediaSequence = snapshot.mediaSequence;
-                boolean newFailureWindow = liveSegmentTimeoutWindowStartedMs == C.TIME_UNSET
-                        || now - liveSegmentTimeoutWindowStartedMs > LIVE_HLS_FAILURE_WINDOW_MS
-                        || (liveSegmentTimeoutHost != null
-                            && !liveSegmentTimeoutHost.equalsIgnoreCase(serverHost));
-                if (newFailureWindow) {
-                    liveSegmentTimeoutWindowStartedMs = now;
-                    liveSegmentTimeoutCount = 0;
-                    liveSegmentTimeoutBaselineSequence = mediaSequence;
-                    liveSegmentTimeoutHost = serverHost;
-                    liveSegmentTimeoutReported = false;
-                }
-
-                liveSegmentTimeoutLastFailureMs = now;
-                failureCount = ++liveSegmentTimeoutCount;
-                playlistFresh = now - snapshot.loadedAtRealtimeMs <= LIVE_HLS_PLAYLIST_FRESHNESS_MS;
-                playlistAdvanced = playlistFresh
-                        && liveSegmentTimeoutBaselineSequence != C.TIME_UNSET
-                        && mediaSequence > liveSegmentTimeoutBaselineSequence;
-                HlsDiagnostics.log("LIVE_HLS_SEGMENT_CONNECT_TIMEOUT host=" + serverHost
-                        + " consecutiveTimeouts=" + failureCount
-                        + " playlistFresh=" + playlistFresh
-                        + " playlistAdvanced=" + playlistAdvanced
-                        + " mediaSequence=" + mediaSequence
-                        + " baselineSequence=" + liveSegmentTimeoutBaselineSequence);
-
-                shouldNotify = failureCount >= LIVE_HLS_UNREACHABLE_THRESHOLD
-                        && playlistFresh && playlistAdvanced && !liveSegmentTimeoutReported;
-                if (shouldNotify) liveSegmentTimeoutReported = true;
-            }
-
-            if (shouldNotify) {
-                HlsDiagnostics.log("LIVE_HLS_SEGMENT_SERVER_UNREACHABLE host=" + serverHost
-                        + " consecutiveTimeouts=" + failureCount
-                        + " playlistResponsive=true playlistAdvanced=true"
-                        + " mediaSequence=" + mediaSequence);
-                if (liveHlsRecoveryListener != null) {
-                    liveHlsRecoveryListener.onSegmentServerUnreachable(
-                            serverHost, failureCount, mediaSequence);
-                }
-            }
-        }
-
-        synchronized void noteLiveHlsSegmentConnected(Uri segmentUri) {
-            if (!enableLiveBackgroundPlaylistRefresh || liveSegmentTimeoutCount == 0) return;
-            if (liveSegmentTimeoutReported) {
-                HlsDiagnostics.log("LIVE_HLS_SEGMENT_SERVER_RECOVERED host="
-                        + (liveSegmentTimeoutHost == null ? "unknown" : liveSegmentTimeoutHost));
-            }
-            liveSegmentTimeoutWindowStartedMs = C.TIME_UNSET;
-            liveSegmentTimeoutLastFailureMs = C.TIME_UNSET;
-            liveSegmentTimeoutBaselineSequence = C.TIME_UNSET;
-            liveSegmentTimeoutCount = 0;
-            liveSegmentTimeoutHost = null;
-            liveSegmentTimeoutReported = false;
-        }
 
         private static final class SegmentReplacement {
             final long sequence;
@@ -1569,9 +1430,6 @@ final class CatchupHlsRecovery {
                     throwIfSuperseded();
                     expectedLength = length == C.LENGTH_UNSET ? C.LENGTH_UNSET : bytesRead + length;
                     prepareCatchupSegmentCapture(currentSpec, length, segmentSequence);
-                    if (dataType == C.DATA_TYPE_MEDIA) {
-                        controller.noteLiveHlsSegmentConnected(currentSpec.uri);
-                    }
                     long openDurationMs = Math.max(0L,
                             android.os.SystemClock.elapsedRealtime() - requestStartedAtRealtimeMs);
                     long seekElapsedMs = seekState == null ? C.TIME_UNSET : seekState.getSeekElapsedRealtimeMs();
@@ -1589,9 +1447,6 @@ final class CatchupHlsRecovery {
                     throwIfSuperseded();
                     HlsDiagnostics.log("SEGMENT_OPEN_ERROR uri=" + safeUri(currentSpec.uri)
                             + " sequence=" + segmentSequence + " " + describeHttpFailure(error));
-                    if (dataType == C.DATA_TYPE_MEDIA) {
-                        controller.recordLiveHlsConnectionTimeout(playlistUri, currentSpec.uri, error);
-                    }
                     if (isExpiredSegment(error) && expiredRetryIndex < RETRY_DELAYS_MS.length) {
                         // Replacing a segment after bytes have already been passed to the
                         // extractor would splice two different segments together.
@@ -1696,11 +1551,6 @@ final class CatchupHlsRecovery {
             }
         }
 
-        /**
-         * Re-resolves a failed Live HLS segment through the original portal and,
-         * when its URL has rotated, retries the same media sequence at the exact
-         * byte offset. A different sequence is never substituted for a partial read.
-         */
         private void prepareCatchupSegmentCapture(DataSpec currentSpec, long openedLength,
                                                   Long sequence) {
             if (!controller.isCatchupHlsPlayback() || dataType != C.DATA_TYPE_MEDIA
@@ -1739,8 +1589,6 @@ final class CatchupHlsRecovery {
             HlsDiagnostics.log("SEGMENT_READ_ERROR uri="
                     + safeUri(segmentBaseSpec == null ? null : segmentBaseSpec.uri)
                     + " bytesRead=" + bytesRead + " " + describeHttpFailure(error));
-            if (dataType == C.DATA_TYPE_MEDIA) {
-}
             long[] retryDelays = retryDelaysForCurrentRequest();
             if (!isTransient(error) || transientRetryIndex >= retryDelays.length) {
                 controller.recordCatchupTransportFailure(error, "READ");
