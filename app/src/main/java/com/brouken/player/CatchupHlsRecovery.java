@@ -171,9 +171,6 @@ final class CatchupHlsRecovery {
         return host != null && host.matches("[A-Za-z0-9._-]{1,253}") ? host : "unknown";
     }
 
-fallbackUri.getHost();
-        return host != null && host.matches("[A-Za-z0-9._-]{1,253}") ? host : "unknown";
-    }
 
     private static boolean isIncompleteStreamRead(IOException error) {
         Throwable current = error;
