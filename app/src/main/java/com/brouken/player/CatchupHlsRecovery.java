@@ -136,14 +136,27 @@ final class CatchupHlsRecovery {
     }
 
 
+    private static boolean isConnectionTimeout(IOException error) {
+        Throwable current = error;
+        while (current != null) {
+            if (current instanceof SocketTimeoutException) {
+                String message = current.getMessage();
+                if (message != null) {
+                    String lower = message.toLowerCase(java.util.Locale.ROOT);
+                    if (lower.contains("connect") || lower.contains("connection")) return true;
+                }
+            }
+            current = current.getCause();
+        }
+        return false;
+    }
+
     private static String connectionTimeoutHost(IOException error, Uri fallbackUri) {
         Throwable current = error;
         java.util.regex.Pattern pattern = java.util.regex.Pattern
                 .compile("(?i)failed to connect to ([^/\\s]+)");
         while (current != null) {
-            if (current.getMessage() != null) {
-                // ConnectException and SocketTimeoutException both include the
-                // real redirected segment host in common Android network errors.
+            if (current instanceof SocketTimeoutException && current.getMessage() != null) {
                 java.util.regex.Matcher matcher = pattern.matcher(current.getMessage());
                 if (matcher.find()) {
                     String host = matcher.group(1).trim();
@@ -155,6 +168,10 @@ final class CatchupHlsRecovery {
             current = current.getCause();
         }
         String host = fallbackUri == null ? null : fallbackUri.getHost();
+        return host != null && host.matches("[A-Za-z0-9._-]{1,253}") ? host : "unknown";
+    }
+
+fallbackUri.getHost();
         return host != null && host.matches("[A-Za-z0-9._-]{1,253}") ? host : "unknown";
     }
 
