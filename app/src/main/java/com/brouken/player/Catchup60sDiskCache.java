@@ -79,7 +79,7 @@ final class Catchup60sDiskCache {
         }
 
         long getProbeOffset() {
-            if (!hasKeyframeIndex()) return -1L;
+            if (!hasKeyframeIndex() || rangePrefix == null || rangePrefix.length == 0) return -1L;
             return keyframes.get(keyframes.size() / 2).offset;
         }
 
@@ -136,6 +136,12 @@ final class Catchup60sDiskCache {
             this.rangePrefix=rangePrefix; this.pmtPid=pmtPid; this.videoPid=videoPid;
             this.streamType=streamType; this.audioPidCount=audioPidCount;
             this.packetsScanned=packetsScanned; this.reason=reason;
+        }
+
+        IndexResult withRangePrefix(byte[] prefix, String updatedReason) {
+            return new IndexResult(codec, keyframes, syncOffset,
+                    prefix == null ? null : prefix.clone(), pmtPid, videoPid,
+                    streamType, audioPidCount, packetsScanned, updatedReason);
         }
     }
 
@@ -241,7 +247,6 @@ final class Catchup60sDiskCache {
             previous.file.delete();
             new File(previous.file.getPath() + ".idx").delete();
         }
-        evictFor(capture.bytes);
         if (!capture.tempFile.renameTo(destination)) {
             copyFile(capture.tempFile, destination);
             //noinspection ResultOfMethodCallIgnored
@@ -249,6 +254,21 @@ final class Catchup60sDiskCache {
         }
 
         IndexResult index = indexTransportStream(destination);
+        if ((index.rangePrefix == null || index.rangePrefix.length == 0)
+                && isSupportedVideoCodec(index.codec) && index.videoPid >= 0) {
+            byte[] reusablePrefix = findReusableRangePrefix(index.codec, index.videoPid);
+            if (reusablePrefix != null) {
+                index = index.withRangePrefix(reusablePrefix, "OK_REUSED_PREVIOUS_PSI_PREFIX");
+                HlsDiagnostics.log("CATCHUP_60S_PSI_PREFIX_REUSED codec=" + index.codec
+                        + " videoPid=" + index.videoPid
+                        + " prefixBytes=" + reusablePrefix.length);
+            } else {
+                HlsDiagnostics.log("CATCHUP_60S_PSI_PREFIX_NOT_AVAILABLE codec=" + index.codec
+                        + " videoPid=" + index.videoPid
+                        + " reason=no_compatible_cached_segment");
+            }
+        }
+        evictFor(capture.bytes);
         CacheEntry entry = new CacheEntry(destination, destination.length(), index);
         entries.put(capture.key, entry);
         totalBytes += entry.length;
@@ -289,6 +309,21 @@ final class Catchup60sDiskCache {
             return null;
         }
         return entry;
+    }
+
+    private byte[] findReusableRangePrefix(String codec, int videoPid) {
+        if (!isSupportedVideoCodec(codec) || videoPid < 0) return null;
+        for (CacheEntry candidate : entries.values()) {
+            if (candidate == null || candidate.rangePrefix == null
+                    || candidate.rangePrefix.length == 0
+                    || !candidate.hasKeyframeIndex()
+                    || candidate.videoPid != videoPid
+                    || !codec.equals(candidate.codec)) {
+                continue;
+            }
+            return candidate.buildRangePrefix();
+        }
+        return null;
     }
 
     private void evictFor(long incomingBytes) {
@@ -364,8 +399,10 @@ final class Catchup60sDiskCache {
         int pmtPid = -1, videoPid = -1, streamType = -1, audioPidCount = 0;
         String codec = "UNKNOWN";
         boolean patFound = false, pmtFound = false, pmtSeen = false;
+        boolean syntheticPatUsed = false;
         long firstPts = -1L, pesOffset = -1L, pesPts = -1L, packetsScanned = 0L;
         ByteArrayOutputStreamPes pes = null;
+        FallbackVideoScanner fallbackScanner = new FallbackVideoScanner();
 
         try (RandomAccessFile input = new RandomAccessFile(file, "r")) {
             byte[] packet = new byte[TS_PACKET_SIZE];
@@ -396,7 +433,15 @@ final class Catchup60sDiskCache {
                     if (patPackets.size() < 8) patPackets.add(packet.clone());
                     for (byte[] section : patAssembler.consume(packet, payloadOffset, payloadStart)) {
                         int foundPid = parsePatPmtPid(section);
-                        if (foundPid >= 0) { pmtPid = foundPid; patFound = true; break; }
+                        if (foundPid >= 0) {
+                            if (pmtPid != foundPid) {
+                                pmtAssembler = new PsiSectionAssembler();
+                                pmtPackets.clear();
+                            }
+                            pmtPid = foundPid;
+                            patFound = true;
+                            break;
+                        }
                     }
                 } else if (pmtPid >= 0 && pid == pmtPid && !pmtFound) {
                     if (pmtPackets.size() < 16) pmtPackets.add(packet.clone());
@@ -406,9 +451,48 @@ final class Catchup60sDiskCache {
                         pmtSeen = true;
                         audioPidCount = Math.max(audioPidCount, info.audioPidCount);
                         if (info.videoPid >= 0) {
-                            videoPid = info.videoPid; streamType = info.streamType; codec = info.codec;
+                            videoPid = info.videoPid;
+                            streamType = info.streamType;
+                            codec = info.codec;
                             pmtFound = true;
-                            rangePrefix = concatenatePackets(patPackets, pmtPackets);
+                            if (patFound) {
+                                rangePrefix = concatenatePackets(patPackets, pmtPackets);
+                            } else {
+                                byte[] syntheticPat = buildSyntheticPatPacket(pmtPid);
+                                if (syntheticPat != null) {
+                                    rangePrefix = concatenatePackets(
+                                            java.util.Collections.singletonList(syntheticPat), pmtPackets);
+                                    syntheticPatUsed = rangePrefix != null;
+                                }
+                            }
+                            break;
+                        }
+                    }
+                } else if (!pmtFound && payloadStart && pid != pmtPid
+                        && startsPsiSection(packet, payloadOffset, 0x02)) {
+                    // Some IPTV segmenters omit PID 0 (PAT) but still carry a valid
+                    // PMT on its usual PID. Discover that PMT directly and prepend a
+                    // standards-compliant synthetic PAT for the decoder.
+                    pmtPid = pid;
+                    pmtAssembler = new PsiSectionAssembler();
+                    pmtPackets.clear();
+                    if (pmtPackets.size() < 16) pmtPackets.add(packet.clone());
+                    for (byte[] section : pmtAssembler.consume(packet, payloadOffset, true)) {
+                        PmtInfo info = parsePmtVideoStream(section);
+                        if (info == null) continue;
+                        pmtSeen = true;
+                        audioPidCount = Math.max(audioPidCount, info.audioPidCount);
+                        if (info.videoPid >= 0) {
+                            videoPid = info.videoPid;
+                            streamType = info.streamType;
+                            codec = info.codec;
+                            pmtFound = true;
+                            byte[] syntheticPat = buildSyntheticPatPacket(pmtPid);
+                            if (syntheticPat != null) {
+                                rangePrefix = concatenatePackets(
+                                        java.util.Collections.singletonList(syntheticPat), pmtPackets);
+                                syntheticPatUsed = rangePrefix != null;
+                            }
                             break;
                         }
                     }
@@ -417,46 +501,292 @@ final class Catchup60sDiskCache {
                 if (videoPid >= 0 && pid == videoPid) {
                     int payloadLength = TS_PACKET_SIZE - payloadOffset;
                     if (payloadStart) {
-                        addKeyframeIfPresent(keyframes,pes,pesOffset,pesPts,firstPts,streamType);
+                        addKeyframeIfPresent(keyframes, pes, pesOffset, pesPts, firstPts, streamType);
                         pes = new ByteArrayOutputStreamPes();
                         pesOffset = offset;
                         pesPts = -1L;
-                        if (payloadLength > 0) pes.write(packet,payloadOffset,payloadLength);
-                        pesPts = parsePesPts(pes.buffer(),0,pes.size());
+                        if (payloadLength > 0) pes.write(packet, payloadOffset, payloadLength);
+                        pesPts = parsePesPts(pes.buffer(), 0, pes.size());
                         if (firstPts < 0L && pesPts >= 0L) firstPts = pesPts;
                     } else if (pes != null && payloadLength > 0) {
-                        pes.write(packet,payloadOffset,payloadLength);
+                        pes.write(packet, payloadOffset, payloadLength);
                         if (pesPts < 0L) {
-                            pesPts = parsePesPts(pes.buffer(),0,pes.size());
+                            pesPts = parsePesPts(pes.buffer(), 0, pes.size());
                             if (firstPts < 0L && pesPts >= 0L) firstPts = pesPts;
                         }
                     }
+                } else if (videoPid < 0) {
+                    // PMT may be absent entirely. Track only PES streams explicitly
+                    // identified as video (stream_id 0xE0-0xEF), then verify the
+                    // codec through Annex-B SPS/PPS/VPS and random-access NAL units.
+                    fallbackScanner.consume(pid, payloadStart, packet, payloadOffset, offset);
                 }
                 offset += TS_PACKET_SIZE;
             }
-            addKeyframeIfPresent(keyframes,pes,pesOffset,pesPts,firstPts,streamType);
+            addKeyframeIfPresent(keyframes, pes, pesOffset, pesPts, firstPts, streamType);
+            fallbackScanner.finish();
         } catch (IOException error) {
             HlsDiagnostics.log("CATCHUP_60S_INDEX_SCAN_ERROR reason=" + error.getClass().getSimpleName());
-            return new IndexResult("UNKNOWN",new ArrayList<>(),syncOffset,null,
-                    pmtPid,videoPid,streamType,audioPidCount,packetsScanned,"INDEX_IO_ERROR");
+            return new IndexResult("UNKNOWN", new ArrayList<>(), syncOffset, null,
+                    pmtPid, videoPid, streamType, audioPidCount, packetsScanned, "INDEX_IO_ERROR");
+        }
+
+        boolean pesFallbackUsed = false;
+        if (videoPid < 0 && fallbackScanner.videoPid >= 0) {
+            videoPid = fallbackScanner.videoPid;
+            if (isSupportedVideoCodec(fallbackScanner.codec)) {
+                codec = fallbackScanner.codec;
+                streamType = "H264".equals(codec) ? 0x1b : 0x24;
+                keyframes.clear();
+                keyframes.addAll(fallbackScanner.keyframes);
+                pesFallbackUsed = true;
+            }
         }
 
         String reason;
-        if (!patFound) reason="PAT_NOT_FOUND";
-        else if (pmtPid<0 || !pmtSeen) reason="PMT_NOT_FOUND";
-        else if (videoPid<0 || !isSupportedVideoCodec(codec)) reason="NO_SUPPORTED_VIDEO_STREAM";
-        else if (keyframes.size()<2) reason=keyframes.isEmpty()?"NO_RANDOM_ACCESS_PICTURES":"ONLY_ONE_RANDOM_ACCESS_PICTURE";
-        else if (rangePrefix==null || rangePrefix.length==0) reason="PAT_PMT_PREFIX_NOT_AVAILABLE";
-        else reason="OK";
+        if (videoPid < 0) reason = !patFound ? "PAT_NOT_FOUND" : "NO_VIDEO_PID";
+        else if (!isSupportedVideoCodec(codec)) reason = "NO_SUPPORTED_VIDEO_STREAM";
+        else if (keyframes.size() < 2) {
+            reason = keyframes.isEmpty() ? "NO_RANDOM_ACCESS_PICTURES" : "ONLY_ONE_RANDOM_ACCESS_PICTURE";
+        } else if (rangePrefix == null || rangePrefix.length == 0) {
+            reason = pesFallbackUsed ? "PES_FALLBACK_PSI_PREFIX_UNAVAILABLE" : "PSI_PREFIX_NOT_AVAILABLE";
+        } else if (pesFallbackUsed) reason = "OK_PES_FALLBACK";
+        else if (syntheticPatUsed) reason = "OK_SYNTHETIC_PAT";
+        else reason = "OK";
 
-        if (!"OK".equals(reason)) {
-            HlsDiagnostics.log("CATCHUP_60S_INDEX_SCAN_DETAIL reason="+reason
-                    +" syncOffset="+syncOffset+" patFound="+patFound+" pmtPid="+pmtPid
-                    +" pmtSeen="+pmtSeen+" videoPid="+videoPid+" streamType="+streamType
-                    +" codec="+codec+" keyframes="+keyframes.size()+" packetsScanned="+packetsScanned);
+        if (!"OK".equals(reason) && !"OK_SYNTHETIC_PAT".equals(reason)
+                && !"OK_PES_FALLBACK".equals(reason)) {
+            HlsDiagnostics.log("CATCHUP_60S_INDEX_SCAN_DETAIL reason=" + reason
+                    + " syncOffset=" + syncOffset + " patFound=" + patFound
+                    + " syntheticPatUsed=" + syntheticPatUsed
+                    + " pmtPid=" + pmtPid + " pmtSeen=" + pmtSeen
+                    + " videoPid=" + videoPid + " streamType=" + streamType
+                    + " codec=" + codec + " keyframes=" + keyframes.size()
+                    + " pesFallback=" + pesFallbackUsed
+                    + " fallbackPid=" + fallbackScanner.videoPid
+                    + " fallbackCodec=" + fallbackScanner.codec
+                    + " fallbackPesCount=" + fallbackScanner.pesCount
+                    + " packetsScanned=" + packetsScanned);
+        } else {
+            HlsDiagnostics.log("CATCHUP_60S_INDEX_SCAN_DETAIL reason=" + reason
+                    + " syncOffset=" + syncOffset + " patFound=" + patFound
+                    + " syntheticPatUsed=" + syntheticPatUsed
+                    + " pmtPid=" + pmtPid + " pmtSeen=" + pmtSeen
+                    + " videoPid=" + videoPid + " streamType=" + streamType
+                    + " codec=" + codec + " keyframes=" + keyframes.size()
+                    + " pesFallback=" + pesFallbackUsed
+                    + " rangePrefixBytes=" + (rangePrefix == null ? 0 : rangePrefix.length)
+                    + " packetsScanned=" + packetsScanned);
         }
-        return new IndexResult(codec,keyframes,syncOffset,rangePrefix,pmtPid,videoPid,
-                streamType,audioPidCount,packetsScanned,reason);
+        return new IndexResult(codec, keyframes, syncOffset, rangePrefix, pmtPid,
+                videoPid, streamType, audioPidCount, packetsScanned, reason);
+    }
+
+    private static boolean startsPsiSection(byte[] packet, int payloadOffset, int tableId) {
+        if (packet == null || payloadOffset < 0 || payloadOffset >= TS_PACKET_SIZE) return false;
+        int pointer = packet[payloadOffset] & 0xff;
+        int sectionStart = payloadOffset + 1 + pointer;
+        return sectionStart >= payloadOffset && sectionStart < TS_PACKET_SIZE
+                && (packet[sectionStart] & 0xff) == tableId;
+    }
+
+    private static byte[] buildSyntheticPatPacket(int pmtPid) {
+        if (pmtPid <= 0 || pmtPid > 0x1fff) return null;
+        byte[] packet = new byte[TS_PACKET_SIZE];
+        java.util.Arrays.fill(packet, (byte) 0xff);
+        packet[0] = 0x47;
+        packet[1] = 0x40;
+        packet[2] = 0x00;
+        packet[3] = 0x10;
+        packet[4] = 0x00; // pointer_field
+        byte[] section = new byte[16];
+        section[0] = 0x00;
+        section[1] = (byte) 0xb0;
+        section[2] = 0x0d;
+        section[3] = 0x00;
+        section[4] = 0x01; // transport_stream_id
+        section[5] = (byte) 0xc1; // current, version 0
+        section[6] = 0x00;
+        section[7] = 0x00;
+        section[8] = 0x00; // program_number 1
+        section[9] = 0x01;
+        section[10] = (byte) (0xe0 | ((pmtPid >> 8) & 0x1f));
+        section[11] = (byte) (pmtPid & 0xff);
+        long crc = mpeg2Crc32(section, 0, 12);
+        section[12] = (byte) (crc >>> 24);
+        section[13] = (byte) (crc >>> 16);
+        section[14] = (byte) (crc >>> 8);
+        section[15] = (byte) crc;
+        System.arraycopy(section, 0, packet, 5, section.length);
+        return packet;
+    }
+
+    private static long mpeg2Crc32(byte[] data, int offset, int length) {
+        long crc = 0xffffffffL;
+        for (int i = offset; i < offset + length; i++) {
+            crc ^= (long) (data[i] & 0xff) << 24;
+            for (int bit = 0; bit < 8; bit++) {
+                crc = (crc & 0x80000000L) != 0L
+                        ? ((crc << 1) ^ 0x04c11db7L) & 0xffffffffL
+                        : (crc << 1) & 0xffffffffL;
+            }
+        }
+        return crc & 0xffffffffL;
+    }
+
+    private static final class NalEvidence {
+        boolean avcSps;
+        boolean avcPps;
+        boolean avcIdr;
+        boolean hevcVps;
+        boolean hevcSps;
+        boolean hevcPps;
+        boolean hevcIdr;
+    }
+
+    private static NalEvidence inspectPesNals(ByteArrayOutputStreamPes pes) {
+        NalEvidence evidence = new NalEvidence();
+        if (pes == null || pes.size() < 10) return evidence;
+        byte[] data = pes.buffer();
+        int length = pes.size();
+        int start = 9;
+        if (length > 8) start = Math.min(length, 9 + (data[8] & 0xff));
+        for (int i = start; i + 4 < length; i++) {
+            int nal = -1;
+            if (data[i] == 0 && data[i + 1] == 0 && data[i + 2] == 1) {
+                nal = i + 3;
+            } else if (data[i] == 0 && data[i + 1] == 0
+                    && data[i + 2] == 0 && data[i + 3] == 1) {
+                nal = i + 4;
+            }
+            if (nal < 0 || nal + 1 >= length) continue;
+            int first = data[nal] & 0xff;
+            if ((first & 0x80) != 0) continue;
+            int avcType = first & 0x1f;
+            if (avcType == 7) evidence.avcSps = true;
+            else if (avcType == 8) evidence.avcPps = true;
+            else if (avcType == 5) evidence.avcIdr = true;
+
+            int hevcType = (first >> 1) & 0x3f;
+            boolean validHevcHeader = (data[nal + 1] & 0x07) != 0;
+            if (validHevcHeader) {
+                if (hevcType == 32) evidence.hevcVps = true;
+                else if (hevcType == 33) evidence.hevcSps = true;
+                else if (hevcType == 34) evidence.hevcPps = true;
+                else if (hevcType >= 16 && hevcType <= 21) evidence.hevcIdr = true;
+            }
+        }
+        return evidence;
+    }
+
+    private static final class PendingKeyframe {
+        final long offset;
+        final long pts;
+        final boolean hevc;
+
+        PendingKeyframe(long offset, long pts, boolean hevc) {
+            this.offset = offset;
+            this.pts = pts;
+            this.hevc = hevc;
+        }
+    }
+
+    private static final class FallbackVideoScanner {
+        int videoPid = -1;
+        String codec = "UNKNOWN";
+        final List<Keyframe> keyframes = new ArrayList<>();
+        private final List<PendingKeyframe> pending = new ArrayList<>();
+        private ByteArrayOutputStreamPes pes;
+        private long pesOffset = -1L;
+        private long pesPts = -1L;
+        private long firstPts = -1L;
+        private boolean avcSpsSeen;
+        private boolean avcPpsSeen;
+        private boolean hevcVpsSeen;
+        private boolean hevcSpsSeen;
+        private boolean hevcPpsSeen;
+        long pesCount;
+
+        void consume(int pid, boolean payloadStart, byte[] packet, int payloadOffset, long packetOffset) {
+            if (payloadStart) {
+                if (pes != null && pid == videoPid) finishCurrent();
+                int streamId = readPesStreamId(packet, payloadOffset);
+                if (streamId >= 0xe0 && streamId <= 0xef
+                        && (videoPid < 0 || videoPid == pid)) {
+                    videoPid = pid;
+                    pes = new ByteArrayOutputStreamPes();
+                    pesOffset = packetOffset;
+                    pesPts = -1L;
+                    int payloadLength = TS_PACKET_SIZE - payloadOffset;
+                    if (payloadLength > 0) pes.write(packet, payloadOffset, payloadLength);
+                    updatePts();
+                }
+            } else if (pes != null && pid == videoPid && payloadOffset < TS_PACKET_SIZE) {
+                pes.write(packet, payloadOffset, TS_PACKET_SIZE - payloadOffset);
+                updatePts();
+            }
+        }
+
+        private void updatePts() {
+            if (pes == null || pesPts >= 0L) return;
+            pesPts = parsePesPts(pes.buffer(), 0, pes.size());
+            if (firstPts < 0L && pesPts >= 0L) firstPts = pesPts;
+        }
+
+        void finish() {
+            finishCurrent();
+        }
+
+        private void finishCurrent() {
+            if (pes == null) return;
+            pesCount++;
+            updatePts();
+            NalEvidence evidence = inspectPesNals(pes);
+            avcSpsSeen |= evidence.avcSps;
+            avcPpsSeen |= evidence.avcPps;
+            hevcVpsSeen |= evidence.hevcVps;
+            hevcSpsSeen |= evidence.hevcSps;
+            hevcPpsSeen |= evidence.hevcPps;
+
+            if (hevcSpsSeen && (hevcVpsSeen || hevcPpsSeen)) codec = "HEVC";
+            else if (avcSpsSeen && avcPpsSeen) codec = "H264";
+            else if (hevcSpsSeen) codec = "HEVC";
+            else if (avcSpsSeen) codec = "H264";
+
+            if (evidence.avcIdr) pending.add(new PendingKeyframe(pesOffset, pesPts, false));
+            if (evidence.hevcIdr) pending.add(new PendingKeyframe(pesOffset, pesPts, true));
+            flushPending();
+            pes = null;
+            pesOffset = -1L;
+            pesPts = -1L;
+        }
+
+        private void flushPending() {
+            if (!isSupportedVideoCodec(codec) || firstPts < 0L) return;
+            boolean selectedHevc = "HEVC".equals(codec);
+            java.util.Iterator<PendingKeyframe> iterator = pending.iterator();
+            while (iterator.hasNext() && keyframes.size() < MAX_INDEX_ENTRIES) {
+                PendingKeyframe candidate = iterator.next();
+                if (candidate.hevc != selectedHevc) {
+                    if (candidate.hevc == selectedHevc) iterator.remove();
+                    continue;
+                }
+                long timeMs = relativePtsMillis(candidate.pts, firstPts);
+                if (timeMs >= 0L && candidate.offset >= 0L
+                        && (keyframes.isEmpty()
+                            || keyframes.get(keyframes.size() - 1).offset != candidate.offset)) {
+                    keyframes.add(new Keyframe(candidate.offset, timeMs));
+                }
+                iterator.remove();
+            }
+        }
+
+        private static int readPesStreamId(byte[] packet, int payloadOffset) {
+            if (packet == null || payloadOffset < 0 || payloadOffset + 4 > TS_PACKET_SIZE
+                    || packet[payloadOffset] != 0 || packet[payloadOffset + 1] != 0
+                    || packet[payloadOffset + 2] != 1) return -1;
+            return packet[payloadOffset + 3] & 0xff;
+        }
     }
 
     private static long findTransportStreamSyncOffset(File file) {
