@@ -406,11 +406,16 @@ final class Catchup60sDiskCache {
                         addKeyframeIfPresent(keyframes,pes,pesOffset,pesPts,firstPts,streamType);
                         pes = new ByteArrayOutputStreamPes();
                         pesOffset = offset;
-                        pesPts = parsePesPts(packet,payloadOffset,payloadLength);
-                        if (firstPts < 0L && pesPts >= 0L) firstPts = pesPts;
+                        pesPts = -1L;
                         if (payloadLength > 0) pes.write(packet,payloadOffset,payloadLength);
+                        pesPts = parsePesPts(pes.buffer(),0,pes.size());
+                        if (firstPts < 0L && pesPts >= 0L) firstPts = pesPts;
                     } else if (pes != null && payloadLength > 0) {
                         pes.write(packet,payloadOffset,payloadLength);
+                        if (pesPts < 0L) {
+                            pesPts = parsePesPts(pes.buffer(),0,pes.size());
+                            if (firstPts < 0L && pesPts >= 0L) firstPts = pesPts;
+                        }
                     }
                 }
                 offset += TS_PACKET_SIZE;
@@ -543,7 +548,10 @@ final class Catchup60sDiskCache {
             String candidate=codecForStreamType(type);
             if("UNKNOWN".equals(candidate)) candidate=parseVideoCodecDescriptor(section,descStart,descEnd);
             if(videoPid<0&&!"UNKNOWN".equals(candidate)) {
-                videoPid=elementaryPid; videoType=type; codec=candidate;
+                videoPid=elementaryPid;
+                videoType="H264".equals(candidate)?0x1b
+                        :"HEVC".equals(candidate)?0x24:type;
+                codec=candidate;
             } else if(isAudioStreamType(type,section,descStart,descEnd)) audioCount++;
             p=descEnd;
         }
@@ -597,9 +605,9 @@ final class Catchup60sDiskCache {
     }
 
     private static long parsePesPts(byte[] packet,int offset,int length) {
-        if(length<14||offset<0||offset+14>packet.length||packet[offset]!=0
-                ||packet[offset+1]!=0||packet[offset+2]!=1||(packet[offset+7]&0x80)==0
-                ||(packet[offset+8]&0xff)<5) return -1L;
+        if(packet==null||length<14||offset<0||offset+14>packet.length
+                ||packet[offset]!=0||packet[offset+1]!=0||packet[offset+2]!=1
+                ||(packet[offset+7]&0x80)==0||(packet[offset+8]&0xff)<5) return -1L;
         return ((long)(packet[offset+9]&0x0e)<<29)
                 |((long)(packet[offset+10]&0xff)<<22)
                 |((long)(packet[offset+11]&0xfe)<<14)
@@ -639,7 +647,7 @@ final class Catchup60sDiskCache {
             if(nal<0||nal>=length) continue;
             int first=data[nal]&0xff;
             if(streamType==0x1b&&(first&0x1f)==5) return true;
-            if(streamType==0x24) { int type=(first>>1)&0x3f; if(type>=16&&type<=20)return true; }
+            if(streamType==0x24) { int type=(first>>1)&0x3f; if(type>=16&&type<=21)return true; }
         }
         return false;
     }
