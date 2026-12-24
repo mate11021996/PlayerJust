@@ -49,6 +49,7 @@ final class Catchup60sDiskCache {
         final int pmtPid;
         final int videoPid;
         final int streamType;
+        final int audioPid;
         final int audioPidCount;
         final long packetsScanned;
         final String indexReason;
@@ -63,6 +64,7 @@ final class Catchup60sDiskCache {
             this.pmtPid = index.pmtPid;
             this.videoPid = index.videoPid;
             this.streamType = index.streamType;
+            this.audioPid = index.audioPid;
             this.audioPidCount = index.audioPidCount;
             this.packetsScanned = index.packetsScanned;
             this.indexReason = index.reason;
@@ -125,23 +127,24 @@ final class Catchup60sDiskCache {
         final int pmtPid;
         final int videoPid;
         final int streamType;
+        final int audioPid;
         final int audioPidCount;
         final long packetsScanned;
         final String reason;
 
         IndexResult(String codec, List<Keyframe> keyframes, long syncOffset, byte[] rangePrefix,
-                    int pmtPid, int videoPid, int streamType, int audioPidCount,
+                    int pmtPid, int videoPid, int streamType, int audioPid, int audioPidCount,
                     long packetsScanned, String reason) {
             this.codec=codec; this.keyframes=keyframes; this.syncOffset=syncOffset;
             this.rangePrefix=rangePrefix; this.pmtPid=pmtPid; this.videoPid=videoPid;
-            this.streamType=streamType; this.audioPidCount=audioPidCount;
+            this.streamType=streamType; this.audioPid=audioPid; this.audioPidCount=audioPidCount;
             this.packetsScanned=packetsScanned; this.reason=reason;
         }
 
         IndexResult withRangePrefix(byte[] prefix, String updatedReason) {
             return new IndexResult(codec, keyframes, syncOffset,
                     prefix == null ? null : prefix.clone(), pmtPid, videoPid,
-                    streamType, audioPidCount, packetsScanned, updatedReason);
+                    streamType, audioPid, audioPidCount, packetsScanned, updatedReason);
         }
     }
 
@@ -378,6 +381,10 @@ final class Catchup60sDiskCache {
             writer.newLine();
             writer.write("streamType=" + index.streamType);
             writer.newLine();
+            writer.write("audioPid=" + index.audioPid);
+            writer.newLine();
+            writer.write("audioPidCount=" + index.audioPidCount);
+            writer.newLine();
             writer.write("syncOffset=" + index.syncOffset);
             writer.newLine();
             writer.write("indexReason=" + index.reason);
@@ -404,20 +411,23 @@ final class Catchup60sDiskCache {
         List<Keyframe> keyframes = new ArrayList<>();
         long syncOffset = findTransportStreamSyncOffset(file);
         if (syncOffset < 0L) return new IndexResult("UNKNOWN", keyframes, -1L, null,
-                -1, -1, -1, 0, 0L, "TS_SYNC_NOT_FOUND");
+                -1, -1, -1, -1, 0, 0L, "TS_SYNC_NOT_FOUND");
 
         PsiSectionAssembler patAssembler = new PsiSectionAssembler();
         PsiSectionAssembler pmtAssembler = new PsiSectionAssembler();
         List<byte[]> patPackets = new ArrayList<>();
         List<byte[]> pmtPackets = new ArrayList<>();
         byte[] rangePrefix = null;
-        int pmtPid = -1, videoPid = -1, streamType = -1, audioPidCount = 0;
+        int pmtPid = -1, pmtProgramNumber = -1, pcrPid = -1, videoPid = -1, streamType = -1;
+        int audioPid = -1, audioPidCount = 0, audioStreamType = -1;
+        int pmtCandidatePackets = 0;
         String codec = "UNKNOWN";
         boolean patFound = false, pmtFound = false, pmtSeen = false;
-        boolean syntheticPatUsed = false;
+        boolean syntheticPatUsed = false, syntheticPmtUsed = false;
         long firstPts = -1L, pesOffset = -1L, pesPts = -1L, packetsScanned = 0L;
         ByteArrayOutputStreamPes pes = null;
         FallbackVideoScanner fallbackScanner = new FallbackVideoScanner();
+        FallbackAudioScanner audioScanner = new FallbackAudioScanner();
 
         try (RandomAccessFile input = new RandomAccessFile(file, "r")) {
             byte[] packet = new byte[TS_PACKET_SIZE];
@@ -433,6 +443,10 @@ final class Catchup60sDiskCache {
                 int pid = ((packet[1] & 0x1f) << 8) | (packet[2] & 0xff);
                 boolean payloadStart = (packet[1] & 0x40) != 0;
                 int adaptationControl = (packet[3] >> 4) & 3;
+                if ((adaptationControl == 2 || adaptationControl == 3)
+                        && (packet[4] & 0xff) >= 7 && (packet[5] & 0x10) != 0) {
+                    pcrPid = pid;
+                }
                 if (adaptationControl == 0 || adaptationControl == 2) {
                     offset += TS_PACKET_SIZE;
                     continue;
@@ -443,10 +457,13 @@ final class Catchup60sDiskCache {
                     offset += TS_PACKET_SIZE;
                     continue;
                 }
+                audioScanner.consume(pid, payloadStart, packet, payloadOffset);
 
                 if (pid == 0 && !patFound) {
                     if (patPackets.size() < 8) patPackets.add(packet.clone());
                     for (byte[] section : patAssembler.consume(packet, payloadOffset, payloadStart)) {
+                        int parsedProgram = parsePatProgramNumber(section);
+                        if (parsedProgram > 0) pmtProgramNumber = parsedProgram;
                         int foundPid = parsePatPmtPid(section);
                         if (foundPid >= 0) {
                             if (pmtPid != foundPid) {
@@ -459,12 +476,18 @@ final class Catchup60sDiskCache {
                         }
                     }
                 } else if (pmtPid >= 0 && pid == pmtPid && !pmtFound) {
+                    pmtCandidatePackets++;
+                    if (payloadStart) {
+                        int parsedProgram = readPmtProgramNumber(packet, payloadOffset);
+                        if (parsedProgram > 0) pmtProgramNumber = parsedProgram;
+                    }
                     if (pmtPackets.size() < 16) pmtPackets.add(packet.clone());
                     for (byte[] section : pmtAssembler.consume(packet, payloadOffset, payloadStart)) {
                         PmtInfo info = parsePmtVideoStream(section);
                         if (info == null) continue;
                         pmtSeen = true;
                         audioPidCount = Math.max(audioPidCount, info.audioPidCount);
+                        if (audioPid < 0 && info.audioPid >= 0) audioPid = info.audioPid;
                         if (info.videoPid >= 0) {
                             videoPid = info.videoPid;
                             streamType = info.streamType;
@@ -492,6 +515,9 @@ final class Catchup60sDiskCache {
                     pmtPid = pid;
                     pmtAssembler = new PsiSectionAssembler();
                     pmtPackets.clear();
+                    pmtCandidatePackets++;
+                    int parsedProgram = readPmtProgramNumber(packet, payloadOffset);
+                    if (parsedProgram > 0) pmtProgramNumber = parsedProgram;
                     if (pmtPackets.size() < 16) pmtPackets.add(packet.clone());
                     for (byte[] section : pmtAssembler.consume(packet, payloadOffset, true)) {
                         PmtInfo info = parsePmtVideoStream(section);
@@ -545,7 +571,8 @@ final class Catchup60sDiskCache {
         } catch (IOException error) {
             HlsDiagnostics.log("CATCHUP_60S_INDEX_SCAN_ERROR reason=" + error.getClass().getSimpleName());
             return new IndexResult("UNKNOWN", new ArrayList<>(), syncOffset, null,
-                    pmtPid, videoPid, streamType, audioPidCount, packetsScanned, "INDEX_IO_ERROR");
+                    pmtPid, videoPid, streamType, audioPid, audioPidCount,
+                    packetsScanned, "INDEX_IO_ERROR");
         }
 
         boolean pesFallbackUsed = false;
@@ -559,6 +586,53 @@ final class Catchup60sDiskCache {
                 pesFallbackUsed = true;
             }
         }
+        if (audioPid < 0) {
+            AudioTrack detectedAudio = audioScanner.firstTrack();
+            if (detectedAudio != null) {
+                audioPid = detectedAudio.pid;
+                audioStreamType = detectedAudio.streamType;
+                audioPidCount = Math.max(audioPidCount, 1);
+            }
+        }
+        if (audioStreamType < 0 && audioPid >= 0) {
+            AudioTrack detectedAudio = audioScanner.trackForPid(audioPid);
+            if (detectedAudio != null) audioStreamType = detectedAudio.streamType;
+        }
+
+        if ((rangePrefix == null || rangePrefix.length == 0) && pesFallbackUsed
+                && pmtPid > 0 && pmtProgramNumber > 0 && pcrPid >= 0
+                && videoPid >= 0 && audioPid >= 0 && audioStreamType >= 0) {
+            byte[] syntheticPat = buildSyntheticPatPacket(pmtPid, pmtProgramNumber);
+            byte[] syntheticPmt = buildSyntheticPmtPacket(pmtPid, pmtProgramNumber,
+                    pcrPid, videoPid, streamType, audioPid, audioStreamType);
+            if (syntheticPat != null && syntheticPmt != null) {
+                rangePrefix = concatenatePackets(
+                        java.util.Collections.singletonList(syntheticPat),
+                        java.util.Collections.singletonList(syntheticPmt));
+                syntheticPatUsed = rangePrefix != null;
+                syntheticPmtUsed = rangePrefix != null;
+            }
+        }
+
+        HlsDiagnostics.log("CATCHUP_60S_PSI_ASSEMBLY_DETAIL"
+                + " patSections=" + patAssembler.completedSections
+                + " pmtPid=" + pmtPid
+                + " pmtProgramNumber=" + pmtProgramNumber
+                + " pmtCandidatePackets=" + pmtCandidatePackets
+                + " pmtSections=" + pmtAssembler.completedSections
+                + " pmtContinuityErrors=" + pmtAssembler.continuityErrors
+                + " pmtPartialBytes=" + pmtAssembler.partialBytes()
+                + " pmtExpectedBytes=" + pmtAssembler.expectedBytes()
+                + " pmtDroppedPartial=" + pmtAssembler.droppedPartials
+                + " pmtInvalidPointers=" + pmtAssembler.invalidPointers
+                + " pcrPid=" + pcrPid
+                + " patFound=" + patFound
+                + " pmtSeen=" + pmtSeen
+                + " pmtFound=" + pmtFound
+                + " audioPid=" + audioPid
+                + " audioStreamType=" + audioStreamType
+                + " audioPidCount=" + audioPidCount
+                + " syntheticPmtUsed=" + syntheticPmtUsed);
 
         String reason;
         if (videoPid < 0) reason = !patFound ? "PAT_NOT_FOUND" : "NO_VIDEO_PID";
@@ -576,8 +650,13 @@ final class Catchup60sDiskCache {
             HlsDiagnostics.log("CATCHUP_60S_INDEX_SCAN_DETAIL reason=" + reason
                     + " syncOffset=" + syncOffset + " patFound=" + patFound
                     + " syntheticPatUsed=" + syntheticPatUsed
-                    + " pmtPid=" + pmtPid + " pmtSeen=" + pmtSeen
+                    + " pmtPid=" + pmtPid + " pmtProgramNumber=" + pmtProgramNumber
+                    + " pmtSeen=" + pmtSeen + " pmtFound=" + pmtFound
                     + " videoPid=" + videoPid + " streamType=" + streamType
+                    + " pcrPid=" + pcrPid
+                    + " audioPid=" + audioPid + " audioStreamType=" + audioStreamType
+                    + " audioPidCount=" + audioPidCount
+                    + " syntheticPmtUsed=" + syntheticPmtUsed
                     + " codec=" + codec + " keyframes=" + keyframes.size()
                     + " pesFallback=" + pesFallbackUsed
                     + " fallbackPid=" + fallbackScanner.videoPid
@@ -596,15 +675,38 @@ final class Catchup60sDiskCache {
                     + " packetsScanned=" + packetsScanned);
         }
         return new IndexResult(codec, keyframes, syncOffset, rangePrefix, pmtPid,
-                videoPid, streamType, audioPidCount, packetsScanned, reason);
+                videoPid, streamType, audioPid, audioPidCount, packetsScanned, reason);
     }
 
     private static boolean startsPsiSection(byte[] packet, int payloadOffset, int tableId) {
         if (packet == null || payloadOffset < 0 || payloadOffset >= TS_PACKET_SIZE) return false;
         int pointer = packet[payloadOffset] & 0xff;
         int sectionStart = payloadOffset + 1 + pointer;
-        return sectionStart >= payloadOffset && sectionStart < TS_PACKET_SIZE
+        return pointer <= TS_PACKET_SIZE - payloadOffset - 2
+                && sectionStart >= payloadOffset + 1 && sectionStart < TS_PACKET_SIZE
                 && (packet[sectionStart] & 0xff) == tableId;
+    }
+
+    private static int readPmtProgramNumber(byte[] packet, int payloadOffset) {
+        if (packet == null || payloadOffset < 0 || payloadOffset >= TS_PACKET_SIZE) return -1;
+        int pointer = packet[payloadOffset] & 0xff;
+        int start = payloadOffset + 1 + pointer;
+        if (pointer > TS_PACKET_SIZE - payloadOffset - 2 || start + 5 > TS_PACKET_SIZE
+                || (packet[start] & 0xff) != 0x02) return -1;
+        int program = ((packet[start + 3] & 0xff) << 8) | (packet[start + 4] & 0xff);
+        return program > 0 ? program : -1;
+    }
+
+    private static int parsePatProgramNumber(byte[] section) {
+        if (section == null || section.length < 12 || (section[0] & 0xff) != 0x00) return -1;
+        int total = 3 + (((section[1] & 0x0f) << 8) | (section[2] & 0xff));
+        if (total > section.length || total < 12) return -1;
+        int end = total - 4;
+        for (int p = 8; p + 4 <= end; p += 4) {
+            int program = ((section[p] & 0xff) << 8) | (section[p + 1] & 0xff);
+            if (program != 0) return program;
+        }
+        return -1;
     }
 
     private static byte[] buildSyntheticPatPacket(int pmtPid, int programNumber) {
@@ -635,6 +737,53 @@ final class Catchup60sDiskCache {
         section[13] = (byte) (crc >>> 16);
         section[14] = (byte) (crc >>> 8);
         section[15] = (byte) crc;
+        System.arraycopy(section, 0, packet, 5, section.length);
+        return packet;
+    }
+
+    private static byte[] buildSyntheticPmtPacket(int pmtPid, int programNumber,
+            int pcrPid, int videoPid, int videoStreamType, int audioPid, int audioStreamType) {
+        if (pmtPid <= 0 || pmtPid > 0x1fff || programNumber <= 0 || programNumber > 0xffff
+                || pcrPid < 0 || pcrPid > 0x1fff
+                || videoPid < 0 || videoPid > 0x1fff || audioPid < 0 || audioPid > 0x1fff
+                || videoPid == audioPid || videoStreamType <= 0 || videoStreamType > 0xff
+                || audioStreamType <= 0 || audioStreamType > 0xff) return null;
+        byte[] section = new byte[26];
+        int sectionLength = section.length - 3;
+        section[0] = 0x02;
+        section[1] = (byte) (0xb0 | ((sectionLength >> 8) & 0x0f));
+        section[2] = (byte) sectionLength;
+        section[3] = (byte) ((programNumber >> 8) & 0xff);
+        section[4] = (byte) (programNumber & 0xff);
+        section[5] = (byte) 0xc1;
+        section[6] = 0x00;
+        section[7] = 0x00;
+        section[8] = (byte) (0xe0 | ((pcrPid >> 8) & 0x1f));
+        section[9] = (byte) (pcrPid & 0xff);
+        section[10] = (byte) 0xf0;
+        section[11] = 0x00;
+        section[12] = (byte) videoStreamType;
+        section[13] = (byte) (0xe0 | ((videoPid >> 8) & 0x1f));
+        section[14] = (byte) (videoPid & 0xff);
+        section[15] = (byte) 0xf0;
+        section[16] = 0x00;
+        section[17] = (byte) audioStreamType;
+        section[18] = (byte) (0xe0 | ((audioPid >> 8) & 0x1f));
+        section[19] = (byte) (audioPid & 0xff);
+        section[20] = (byte) 0xf0;
+        section[21] = 0x00;
+        long crc = mpeg2Crc32(section, 0, section.length - 4);
+        section[22] = (byte) (crc >>> 24);
+        section[23] = (byte) (crc >>> 16);
+        section[24] = (byte) (crc >>> 8);
+        section[25] = (byte) crc;
+        byte[] packet = new byte[TS_PACKET_SIZE];
+        java.util.Arrays.fill(packet, (byte) 0xff);
+        packet[0] = 0x47;
+        packet[1] = (byte) (0x40 | ((pmtPid >> 8) & 0x1f));
+        packet[2] = (byte) (pmtPid & 0xff);
+        packet[3] = 0x10;
+        packet[4] = 0x00;
         System.arraycopy(section, 0, packet, 5, section.length);
         return packet;
     }
@@ -706,6 +855,77 @@ final class Catchup60sDiskCache {
             this.offset = offset;
             this.pts = pts;
             this.hevc = hevc;
+        }
+    }
+
+    private static final class AudioTrack {
+        final int pid;
+        final int streamType;
+        AudioTrack(int pid, int streamType) { this.pid=pid; this.streamType=streamType; }
+    }
+
+    private static final class FallbackAudioScanner {
+        static final int MAX_PROBE_BYTES = 4096;
+        private static final int MAX_PROBES = 8;
+        private final Map<Integer, AudioProbe> probes = new LinkedHashMap<>();
+        private final Map<Integer, AudioTrack> tracks = new LinkedHashMap<>();
+
+        void consume(int pid, boolean payloadStart, byte[] packet, int payloadOffset) {
+            if (pid < 0 || payloadOffset < 0 || payloadOffset >= TS_PACKET_SIZE
+                    || tracks.containsKey(pid)) return;
+            AudioProbe probe = probes.get(pid);
+            if (payloadStart) {
+                probes.remove(pid);
+                if (payloadOffset + 4 > TS_PACKET_SIZE || packet[payloadOffset] != 0
+                        || packet[payloadOffset+1] != 0 || packet[payloadOffset+2] != 1) return;
+                int streamId = packet[payloadOffset+3] & 0xff;
+                if (!((streamId >= 0xc0 && streamId <= 0xdf) || streamId == 0xbd)) return;
+                if (probes.size() >= MAX_PROBES) return;
+                probe = new AudioProbe(streamId);
+                probes.put(pid, probe);
+            }
+            if (probe == null) return;
+            probe.append(packet, payloadOffset, TS_PACKET_SIZE-payloadOffset);
+            int type = detectAudioStreamType(probe);
+            if (type > 0) {
+                tracks.put(pid, new AudioTrack(pid,type));
+                probes.remove(pid);
+            }
+        }
+        AudioTrack firstTrack() {
+            return tracks.isEmpty() ? null : tracks.values().iterator().next();
+        }
+        AudioTrack trackForPid(int pid) { return tracks.get(pid); }
+
+        private static int detectAudioStreamType(AudioProbe probe) {
+            if (probe == null || probe.size < 16) return -1;
+            int start = 9 + (probe.bytes[8] & 0xff);
+            if (start < 9 || start >= probe.size) return -1;
+            for (int i=start; i+3<probe.size; i++) {
+                int b0=probe.bytes[i]&0xff, b1=probe.bytes[i+1]&0xff;
+                if (probe.streamId==0xbd && b0==0x0b && b1==0x77) return 0x81;
+                if (probe.streamId>=0xc0 && probe.streamId<=0xdf && b0==0xff) {
+                    if ((b1&0xf6)==0xf0) return 0x0f;
+                    if ((b1&0xe0)==0xe0) {
+                        int version=(b1>>3)&3, layer=(b1>>1)&3;
+                        if (version!=1 && layer!=0) return version==3?0x03:0x04;
+                    }
+                }
+            }
+            return -1;
+        }
+    }
+
+    private static final class AudioProbe {
+        final int streamId;
+        final byte[] bytes = new byte[FallbackAudioScanner.MAX_PROBE_BYTES];
+        int size;
+        AudioProbe(int streamId) { this.streamId=streamId; }
+        void append(byte[] source,int offset,int length) {
+            if(source==null||offset<0||length<=0||size>=bytes.length)return;
+            int accepted=Math.min(length,bytes.length-size);
+            System.arraycopy(source,offset,bytes,size,accepted);
+            size+=accepted;
         }
     }
 
@@ -835,48 +1055,69 @@ final class Catchup60sDiskCache {
     private static final class PsiSectionAssembler {
         private final byte[] partial=new byte[1024];
         private int size;
+        int lastContinuityCounter=-1,completedSections,continuityErrors,droppedPartials,invalidPointers;
         List<byte[]> consume(byte[] packet,int payloadOffset,boolean payloadStart) {
             List<byte[]> out=new ArrayList<>();
-            if(payloadOffset<0||payloadOffset>=TS_PACKET_SIZE) return out;
+            if(packet==null||payloadOffset<0||payloadOffset>=TS_PACKET_SIZE)return out;
+            int cc=packet[3]&0x0f;
+            if(lastContinuityCounter>=0) {
+                int expected=(lastContinuityCounter+1)&0x0f;
+                if(cc==lastContinuityCounter)return out;
+                if(cc!=expected) {
+                    continuityErrors++;
+                    if(size>0)droppedPartials++;
+                    size=0;
+                }
+            }
+            lastContinuityCounter=cc;
             if(payloadStart) {
                 int pointer=packet[payloadOffset++]&0xff;
-                int pointerEnd=Math.min(TS_PACKET_SIZE,payloadOffset+pointer);
-                if(size>0&&pointer>0) append(packet,payloadOffset,pointerEnd,out,false);
+                if(pointer>TS_PACKET_SIZE-payloadOffset) {
+                    invalidPointers++;
+                    if(size>0)droppedPartials++;
+                    size=0; return out;
+                }
+                int pointerEnd=payloadOffset+pointer;
+                if(size>0&&pointer>0)append(packet,payloadOffset,pointerEnd,out,false);
+                if(size>0)droppedPartials++;
                 size=0;
                 append(packet,pointerEnd,TS_PACKET_SIZE,out,true);
-            } else if(size>0) append(packet,payloadOffset,TS_PACKET_SIZE,out,false);
+            } else if(size>0)append(packet,payloadOffset,TS_PACKET_SIZE,out,false);
             return out;
         }
+        int partialBytes(){return size;}
+        int expectedBytes(){return size<3?-1:3+(((partial[1]&0x0f)<<8)|(partial[2]&0xff));}
         private void append(byte[] source,int start,int end,List<byte[]> out,boolean allowNext) {
             int p=start;
             while(p<end) {
-                if(size==0&&(source[p]&0xff)==0xff) return;
+                if(size==0&&(source[p]&0xff)==0xff)return;
                 int needed;
-                if(size<3) needed=3-size;
+                if(size<3)needed=3-size;
                 else {
                     int total=3+(((partial[1]&0x0f)<<8)|(partial[2]&0xff));
-                    if(total<8||total>partial.length) { size=0; if(!allowNext)return; p++; continue; }
+                    if(total<8||total>partial.length){size=0;if(!allowNext)return;p++;continue;}
                     needed=total-size;
                 }
                 int n=Math.min(needed,end-p);
-                System.arraycopy(source,p,partial,size,n); size+=n; p+=n;
-                if(size<3) return;
+                System.arraycopy(source,p,partial,size,n);size+=n;p+=n;
+                if(size<3)return;
                 int total=3+(((partial[1]&0x0f)<<8)|(partial[2]&0xff));
-                if(total<8||total>partial.length) { size=0; if(!allowNext)return; continue; }
+                if(total<8||total>partial.length){size=0;if(!allowNext)return;continue;}
                 if(size==total) {
-                    byte[] section=new byte[size]; System.arraycopy(partial,0,section,0,size);
-                    out.add(section); size=0; if(!allowNext)return;
+                    byte[] section=new byte[size];System.arraycopy(partial,0,section,0,size);
+                    out.add(section);completedSections++;size=0;
+                    if(!allowNext)return;
                 } else return;
             }
         }
     }
 
     private static final class PmtInfo {
-        final int streamType,videoPid,audioPidCount;
+        final int streamType,videoPid,audioPidCount,audioPid;
         final String codec;
-        PmtInfo(int streamType,int videoPid,String codec,int audioPidCount) {
+        PmtInfo(int streamType,int videoPid,String codec,int audioPidCount,int audioPid) {
             this.streamType=streamType; this.videoPid=videoPid; this.codec=codec;
-            this.audioPidCount=audioPidCount;
+            this.audioPidCount=audioPidCount; this.audioPid=audioPid;
         }
     }
 
@@ -900,13 +1141,14 @@ final class Catchup60sDiskCache {
         int programInfo=((section[10]&0x0f)<<8)|(section[11]&0xff);
         int p=12+programInfo;
         if(p>end) return null;
-        int videoPid=-1,videoType=-1,audioCount=0;
+        int videoPid=-1,videoType=-1,audioCount=0,audioPid=-1;
         String codec="UNKNOWN";
         while(p+5<=end) {
             int type=section[p]&0xff;
             int elementaryPid=((section[p+1]&0x1f)<<8)|(section[p+2]&0xff);
             int infoLength=((section[p+3]&0x0f)<<8)|(section[p+4]&0xff);
-            int descStart=p+5,descEnd=Math.min(end,descStart+infoLength);
+            int descStart=p+5,descEnd=descStart+infoLength;
+            if(descEnd>end) return null;
             String candidate=codecForStreamType(type);
             if("UNKNOWN".equals(candidate)) candidate=parseVideoCodecDescriptor(section,descStart,descEnd);
             if(videoPid<0&&!"UNKNOWN".equals(candidate)) {
@@ -914,10 +1156,15 @@ final class Catchup60sDiskCache {
                 videoType="H264".equals(candidate)?0x1b
                         :"HEVC".equals(candidate)?0x24:type;
                 codec=candidate;
-            } else if(isAudioStreamType(type,section,descStart,descEnd)) audioCount++;
+            }
+            if(isAudioStreamType(type,section,descStart,descEnd)) {
+                audioCount++;
+                if(audioPid<0) audioPid=elementaryPid;
+            }
             p=descEnd;
         }
-        return new PmtInfo(videoType,videoPid,codec,audioCount);
+        if(p!=end) return null;
+        return new PmtInfo(videoType,videoPid,codec,audioCount,audioPid);
     }
 
     private static String parseVideoCodecDescriptor(byte[] data,int start,int end) {
