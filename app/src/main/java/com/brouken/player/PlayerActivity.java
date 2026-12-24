@@ -1393,7 +1393,7 @@ public class PlayerActivity extends Activity {
                 playerBuilder.setMediaSourceFactory(
                         CatchupHlsRecovery.createFactory(
                                 growingDataSourceFactory, true, catchupHlsSource,
-                                false, getActiveHlsSeekLoadControl()));
+                                false, getActiveHlsSeekLoadControl(), getCacheDir()));
             } else {
                 playerBuilder.setMediaSourceFactory(new DefaultMediaSourceFactory(
                         growingDataSourceFactory, extractorsFactory));

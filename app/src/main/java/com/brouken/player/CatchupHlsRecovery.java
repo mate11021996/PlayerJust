@@ -21,6 +21,8 @@ import androidx.media3.exoplayer.upstream.LoadErrorHandlingPolicy;
 
 import java.io.ByteArrayOutputStream;
 import java.io.EOFException;
+import java.io.File;
+import java.io.FileInputStream;
 import java.io.IOException;
 import java.io.InterruptedIOException;
 import java.net.ConnectException;
@@ -30,6 +32,8 @@ import java.net.SocketTimeoutException;
 import java.net.UnknownHostException;
 import java.nio.charset.StandardCharsets;
 import java.util.HashMap;
+import java.util.HashSet;
+import java.util.Set;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -54,9 +58,10 @@ final class CatchupHlsRecovery {
             boolean enable404Recovery,
             boolean enableBackgroundPlaylistRefresh,
             boolean enableLiveBackgroundPlaylistRefresh,
-            SeekAwareLoadControl seekState) {
+            SeekAwareLoadControl seekState,
+            File cacheDirectory) {
         RecoveryController controller = new RecoveryController(
-                enableBackgroundPlaylistRefresh, enableLiveBackgroundPlaylistRefresh);
+                enableBackgroundPlaylistRefresh, enableLiveBackgroundPlaylistRefresh, cacheDirectory);
         controller.setPlaylistDataSourceFactory(growingDataSourceFactory);
 
         HlsDataSourceFactory hlsDataSourceFactory = dataType -> {
@@ -273,6 +278,7 @@ final class CatchupHlsRecovery {
         private volatile Uri initialPlaylistRequestUri;
         private volatile Uri initialMediaPlaylistResponseUri;
         private volatile boolean initialRequestReturnedMediaPlaylist;
+        private volatile boolean masterPlaylistIndependentSegments;
         private volatile PlaylistSnapshot latestPlaylistSnapshot;
         private volatile Uri latestPlaylistSnapshotUri;
         // Keep the actual media-segment response host; portal request URLs often redirect.
@@ -283,10 +289,11 @@ final class CatchupHlsRecovery {
         private final LinkedHashMap<String, Long> segmentSequenceHistory = new LinkedHashMap<>();
         private static final int MAX_SEGMENT_SEQUENCE_HISTORY = 512;
         private static final int CATCHUP_SEGMENT_CACHE_MAX_BYTES = 12 * 1024 * 1024;
-        // A single completed catch-up TS segment can be reused by a later seek.
-        // This cache issues no extra network requests and is capped at 12 MiB.
+        // Keep the proven one-segment RAM cache for existing catch-up behavior.
         private long cachedCatchupSegmentSequence = C.TIME_UNSET;
         private byte[] cachedCatchupSegmentBytes;
+        private final Catchup60sDiskCache catchup60sDiskCache;
+        private boolean rangeProbeAttempted;
 
         private static final class PlaylistSnapshot {
             final long version;
@@ -294,17 +301,29 @@ final class CatchupHlsRecovery {
             final long loadedAtRealtimeMs;
             final boolean endList;
             final boolean vodPlaylist;
+            final boolean independentSegments;
+            final boolean encrypted;
+            final boolean fmp4;
+            final boolean sixtySecondSegments;
             final Map<Long, Uri> segmentsBySequence;
+            final Map<Long, Long> segmentDurationsMs;
             final Map<String, Long> sequenceByUri;
             PlaylistSnapshot(long version, long mediaSequence, long loadedAtRealtimeMs,
-                             boolean endList, boolean vodPlaylist,
-                             Map<Long, Uri> segmentsBySequence) {
+                             boolean endList, boolean vodPlaylist, boolean independentSegments,
+                             boolean encrypted, boolean fmp4, boolean sixtySecondSegments,
+                             Map<Long, Uri> segmentsBySequence,
+                             Map<Long, Long> segmentDurationsMs) {
                 this.version = version;
                 this.mediaSequence = mediaSequence;
                 this.loadedAtRealtimeMs = loadedAtRealtimeMs;
                 this.endList = endList;
                 this.vodPlaylist = vodPlaylist;
+                this.independentSegments = independentSegments;
+                this.encrypted = encrypted;
+                this.fmp4 = fmp4;
+                this.sixtySecondSegments = sixtySecondSegments;
                 this.segmentsBySequence = segmentsBySequence;
+                this.segmentDurationsMs = segmentDurationsMs;
                 this.sequenceByUri = new HashMap<>();
                 for (Map.Entry<Long, Uri> entry : segmentsBySequence.entrySet()) {
                     sequenceByUri.put(entry.getValue().toString(), entry.getKey());
@@ -315,11 +334,22 @@ final class CatchupHlsRecovery {
         private long playlistVersion;
 
         RecoveryController(boolean enableBackgroundPlaylistRefresh,
-                           boolean enableLiveBackgroundPlaylistRefresh) {
+                           boolean enableLiveBackgroundPlaylistRefresh,
+                           File cacheDirectory) {
             this.enableBackgroundPlaylistRefresh = enableBackgroundPlaylistRefresh;
             this.enableLiveBackgroundPlaylistRefresh = enableLiveBackgroundPlaylistRefresh;
             this.enableCatchupOutagePortalRefresh =
                     enableBackgroundPlaylistRefresh && !enableLiveBackgroundPlaylistRefresh;
+            Catchup60sDiskCache diskCache = null;
+            if (this.enableCatchupOutagePortalRefresh && cacheDirectory != null) {
+                try {
+                    diskCache = new Catchup60sDiskCache(cacheDirectory);
+                } catch (IOException error) {
+                    HlsDiagnostics.log("CATCHUP_60S_DISK_CACHE_UNAVAILABLE reason="
+                            + error.getClass().getSimpleName());
+                }
+            }
+            this.catchup60sDiskCache = diskCache;
         }
 
         private long getBackgroundPlaylistRefreshIntervalMs() {
@@ -348,6 +378,10 @@ final class CatchupHlsRecovery {
 
         private void stopBackgroundPlaylistRefresh() {
             Handler handler = trackerHandler;
+            if (catchup60sDiskCache != null) {
+                catchup60sDiskCache.clear();
+                HlsDiagnostics.log("CATCHUP_60S_DISK_CACHE_CLEARED reason=playlist_tracker_stopped");
+            }
             BackgroundPlaylistRefreshRunnable runnable = backgroundRefreshRunnable;
             backgroundRefreshRunnable = null;
             if (handler != null && runnable != null) {
@@ -545,6 +579,11 @@ final class CatchupHlsRecovery {
             if (uri == null || bytes == null || bytes.length == 0) return;
             String body = new String(bytes, StandardCharsets.UTF_8);
             if (!body.startsWith("#EXTM3U") || !body.contains("#EXTINF:")) {
+                if (body.startsWith("#EXTM3U") && body.contains("#EXT-X-INDEPENDENT-SEGMENTS")) {
+                    masterPlaylistIndependentSegments = true;
+                    HlsDiagnostics.log("HLS_MASTER_INDEPENDENT_SEGMENTS_DECLARED uri="
+                            + safeUri(uri));
+                }
                 Log.w(TAG, "Playlist parse skipped: uri=" + safeUri(uri) + ", bytes=" + bytes.length
                         + ", startsWithM3u=" + body.startsWith("#EXTM3U")
                         + ", hasExtinf=" + body.contains("#EXTINF:"));
@@ -574,15 +613,37 @@ final class CatchupHlsRecovery {
             }
 
             Map<Long, Uri> segments = new LinkedHashMap<>();
+            Map<Long, Long> segmentDurationsMs = new LinkedHashMap<>();
             long sequence = mediaSequence;
+            long pendingDurationMs = C.TIME_UNSET;
             boolean nextLineIsSegmentUri = false;
+            boolean encrypted = false;
             String[] lines = body.split("\\r?\\n");
+            java.util.regex.Pattern extinfPattern =
+                    java.util.regex.Pattern.compile("^#EXTINF:([0-9]+(?:\\.[0-9]+)?)");
             for (String line : lines) {
+                if (line.startsWith("#EXT-X-KEY:") && !line.contains("METHOD=NONE")) {
+                    encrypted = true;
+                }
                 if (line.startsWith("#EXTINF:")) {
                     nextLineIsSegmentUri = true;
+                    java.util.regex.Matcher durationMatcher = extinfPattern.matcher(line);
+                    if (durationMatcher.find()) {
+                        try {
+                            pendingDurationMs = Math.round(
+                                    Double.parseDouble(durationMatcher.group(1)) * 1000d);
+                        } catch (NumberFormatException ignored) {
+                            pendingDurationMs = C.TIME_UNSET;
+                        }
+                    } else {
+                        pendingDurationMs = C.TIME_UNSET;
+                    }
                 } else if (nextLineIsSegmentUri && !line.isEmpty() && !line.startsWith("#")) {
                     Uri segmentUri = UriUtil.resolveToUri(uri.toString(), line.trim());
-                    segments.put(sequence++, segmentUri);
+                    segments.put(sequence, segmentUri);
+                    if (pendingDurationMs > 0L) segmentDurationsMs.put(sequence, pendingDurationMs);
+                    sequence++;
+                    pendingDurationMs = C.TIME_UNSET;
                     nextLineIsSegmentUri = false;
                 }
             }
@@ -645,13 +706,27 @@ final class CatchupHlsRecovery {
             }
             boolean endList = body.contains("#EXT-X-ENDLIST");
             boolean vodPlaylist = body.contains("#EXT-X-PLAYLIST-TYPE:VOD");
+            boolean independentSegments = body.contains("#EXT-X-INDEPENDENT-SEGMENTS")
+                    || masterPlaylistIndependentSegments;
+            boolean fmp4 = body.contains("#EXT-X-MAP:");
+            boolean sixtySecondSegments = isSixtySecondPlaylist(segmentDurationsMs);
             playlistVersion++;
             PlaylistSnapshot snapshot = new PlaylistSnapshot(
                     playlistVersion, mediaSequence,
-                    android.os.SystemClock.elapsedRealtime(), endList, vodPlaylist, segments);
+                    android.os.SystemClock.elapsedRealtime(), endList, vodPlaylist,
+                    independentSegments, encrypted, fmp4, sixtySecondSegments,
+                    segments, segmentDurationsMs);
             playlistSnapshots.put(key, snapshot);
             latestPlaylistSnapshot = snapshot;
             latestPlaylistSnapshotUri = uri;
+            if (enableCatchupOutagePortalRefresh && sixtySecondSegments) {
+                HlsDiagnostics.log("CATCHUP_60S_PROFILE_ENABLED mediaSequence=" + mediaSequence
+                        + " segments=" + segmentDurationsMs.size()
+                        + " independentSegments=" + independentSegments
+                        + " encrypted=" + encrypted + " fmp4=" + fmp4
+                        + " diskCacheEntries=" + Catchup60sDiskCache.MAX_ENTRIES
+                        + " diskCacheMaxBytes=" + Catchup60sDiskCache.MAX_TOTAL_BYTES);
+            }
             activePlaylistUri = uri;
             notifyAll();
             if (enableLiveBackgroundPlaylistRefresh && !endList && !vodPlaylist) {
@@ -660,6 +735,9 @@ final class CatchupHlsRecovery {
             HlsDiagnostics.log("PLAYLIST_PARSED uri=" + safeUri(uri) + " mediaSequence=" + mediaSequence
                     + " segments=" + segments.size() + " version=" + playlistVersion
                     + " targetDuration=" + tagValue(body, "#EXT-X-TARGETDURATION:")
+                    + " independentSegments=" + independentSegments
+                    + " encrypted=" + encrypted + " fmp4=" + fmp4
+                    + " sixtySecondCatchup=" + (enableCatchupOutagePortalRefresh && sixtySecondSegments)
                     + " endList=" + endList
                     + " liveRefreshIntervalMs="
                     + (enableLiveBackgroundPlaylistRefresh && !endList && !vodPlaylist
@@ -683,6 +761,150 @@ final class CatchupHlsRecovery {
                 if (sequence != null) return sequence;
             }
             return segmentSequenceHistory.get(key);
+        }
+
+        private static boolean isSixtySecondPlaylist(Map<Long, Long> durations) {
+            if (durations == null || durations.size() < 2) return false;
+            int sixtySecondCount = 0;
+            long total = 0L;
+            for (Long duration : durations.values()) {
+                if (duration == null || duration <= 0L) continue;
+                total += duration;
+                if (duration >= 45_000L && duration <= 75_000L) sixtySecondCount++;
+            }
+            return durations.size() >= 2
+                    && sixtySecondCount * 100 >= durations.size() * 80
+                    && total / Math.max(1, durations.size()) >= 45_000L
+                    && total / Math.max(1, durations.size()) <= 75_000L;
+        }
+
+        synchronized boolean isSixtySecondCatchupSegment(Long sequence) {
+            if (!enableCatchupOutagePortalRefresh || sequence == null) return false;
+            PlaylistSnapshot snapshot = latestPlaylistSnapshot;
+            if (snapshot == null || !snapshot.sixtySecondSegments) return false;
+            Long duration = snapshot.segmentDurationsMs.get(sequence);
+            return duration != null && duration >= 45_000L && duration <= 75_000L;
+        }
+
+        synchronized String getSixtySecondCacheKey(Long sequence) {
+            if (!isSixtySecondCatchupSegment(sequence) || latestPlaylistSnapshotUri == null) {
+                return null;
+            }
+            return playlistSnapshotKey(latestPlaylistSnapshotUri) + "|" + sequence;
+        }
+
+        synchronized Catchup60sDiskCache.CacheEntry getCachedSixtySecondSegment(Long sequence) {
+            String key = getSixtySecondCacheKey(sequence);
+            return catchup60sDiskCache == null ? null : catchup60sDiskCache.get(key);
+        }
+
+        synchronized Catchup60sDiskCache.Capture beginSixtySecondCapture(Long sequence) {
+            String key = getSixtySecondCacheKey(sequence);
+            if (catchup60sDiskCache == null || key == null) return null;
+            try {
+                return catchup60sDiskCache.beginCapture(key);
+            } catch (IOException error) {
+                HlsDiagnostics.log("CATCHUP_60S_DISK_CACHE_CAPTURE_START_FAILED reason="
+                        + error.getClass().getSimpleName());
+                return null;
+            }
+        }
+
+        synchronized boolean writeSixtySecondCapture(
+                Catchup60sDiskCache.Capture capture, byte[] buffer, int offset, int length) {
+            return catchup60sDiskCache != null
+                    && catchup60sDiskCache.write(capture, buffer, offset, length);
+        }
+
+        void finishSixtySecondCapture(Catchup60sDiskCache.Capture capture,
+                                      Long sequence, Uri segmentUri) {
+            if (catchup60sDiskCache == null || capture == null) return;
+            try {
+                Catchup60sDiskCache.CacheEntry entry = catchup60sDiskCache.finish(capture);
+                if (entry == null) return;
+                HlsDiagnostics.log("CATCHUP_60S_DISK_CACHE_STORED sequence=" + sequence
+                        + " bytes=" + entry.length + " entriesLimit="
+                        + Catchup60sDiskCache.MAX_ENTRIES + " totalLimitBytes="
+                        + Catchup60sDiskCache.MAX_TOTAL_BYTES);
+                boolean independentTag;
+                synchronized (this) {
+                    PlaylistSnapshot snapshot = latestPlaylistSnapshot;
+                    independentTag = snapshot != null && snapshot.independentSegments;
+                }
+                HlsDiagnostics.log("CATCHUP_60S_KEYFRAME_INDEX sequence=" + sequence
+                        + " codec=" + entry.codec
+                        + " keyframes=" + entry.keyframes.size()
+                        + " usable=" + entry.hasKeyframeIndex()
+                        + " firstOffset=" + (entry.keyframes.isEmpty()
+                            ? -1L : entry.keyframes.get(0).offset)
+                        + " firstKeyframeTimeMs=" + (entry.keyframes.isEmpty()
+                            ? -1L : entry.keyframes.get(0).timeMs)
+                        + " independentTag=" + independentTag
+                        + " independentStartVerified=" + entry.hasIndependentStartKeyframe());
+            } catch (IOException error) {
+                HlsDiagnostics.log("CATCHUP_60S_DISK_CACHE_FINISH_FAILED reason="
+                        + error.getClass().getSimpleName());
+            }
+        }
+
+        synchronized void abortSixtySecondCapture(Catchup60sDiskCache.Capture capture) {
+            if (catchup60sDiskCache != null) catchup60sDiskCache.abort(capture);
+        }
+
+        void probeSixtySecondRangeSupport(Uri segmentUri, Long sequence,
+                                           Catchup60sDiskCache.CacheEntry entry) {
+            final DataSource.Factory factory;
+            final long probeOffset = entry == null ? -1L : entry.getProbeOffset();
+            synchronized (this) {
+                if (rangeProbeAttempted || !enableCatchupOutagePortalRefresh
+                        || segmentUri == null || probeOffset <= 0L
+                        || playlistDataSourceFactory == null) return;
+                rangeProbeAttempted = true;
+                factory = playlistDataSourceFactory;
+            }
+            Thread probeThread = new Thread(() -> {
+                DataSource probe = factory.createDataSource();
+                try {
+                    DataSpec rangeSpec = new DataSpec.Builder()
+                            .setUri(segmentUri)
+                            .setPosition(probeOffset)
+                            .setLength(188L)
+                            .build();
+                    long responseLength = probe.open(rangeSpec);
+                    String contentRange = getHeaderValue(probe.getResponseHeaders(), "Content-Range");
+                    String acceptRanges = getHeaderValue(probe.getResponseHeaders(), "Accept-Ranges");
+                    boolean verified = contentRange != null
+                            && contentRange.toLowerCase(java.util.Locale.ROOT)
+                                .startsWith("bytes " + probeOffset + "-");
+                    HlsDiagnostics.log("CATCHUP_60S_HTTP_RANGE_PROBE sequence=" + sequence
+                            + " offset=" + probeOffset + " verified206=" + verified
+                            + " contentRange=" + (contentRange == null ? "missing" : contentRange)
+                            + " acceptRanges=" + (acceptRanges == null ? "missing" : acceptRanges)
+                            + " responseLength=" + responseLength);
+                    if (verified) {
+                        byte[] oneByte = new byte[1];
+                        probe.read(oneByte, 0, 1);
+                    }
+                } catch (IOException error) {
+                    HlsDiagnostics.log("CATCHUP_60S_HTTP_RANGE_PROBE_FAILED sequence=" + sequence
+                            + " reason=" + error.getClass().getSimpleName());
+                } finally {
+                    closeQuietly(probe);
+                }
+            }, "Catchup60sRangeProbe");
+            probeThread.setDaemon(true);
+            probeThread.start();
+        }
+
+        private static String getHeaderValue(Map<String, List<String>> headers, String name) {
+            if (headers == null || name == null) return null;
+            for (Map.Entry<String, List<String>> entry : headers.entrySet()) {
+                if (entry.getKey() != null && entry.getKey().equalsIgnoreCase(name)
+                        && entry.getValue() != null && !entry.getValue().isEmpty()) {
+                    return entry.getValue().get(0);
+                }
+            }
+            return null;
         }
 
         private PlaylistSnapshot latestSnapshotFor(Uri playlistUri) {
@@ -1287,6 +1509,11 @@ final class CatchupHlsRecovery {
         private boolean servingCachedSegment;
         private ByteArrayOutputStream catchupSegmentCapture;
         private Long catchupSegmentCaptureSequence;
+        private Catchup60sDiskCache.Capture catchup60sDiskCapture;
+        private Long catchup60sDiskCaptureSequence;
+        private FileInputStream cachedSixtySecondInput;
+        private long cachedSixtySecondRemaining;
+        private boolean servingSixtySecondDiskCache;
 
         SegmentRetryDataSource(DataSource upstream, RecoveryController controller, int dataType,
                                 SeekAwareLoadControl seekState) {
@@ -1366,6 +1593,14 @@ final class CatchupHlsRecovery {
             servingCachedSegment = false;
             catchupSegmentCapture = null;
             catchupSegmentCaptureSequence = null;
+            if (cachedSixtySecondInput != null) {
+                try { cachedSixtySecondInput.close(); } catch (IOException ignored) {}
+                cachedSixtySecondInput = null;
+            }
+            cachedSixtySecondRemaining = 0L;
+            servingSixtySecondDiskCache = false;
+            catchup60sDiskCapture = null;
+            catchup60sDiskCaptureSequence = null;
             Long requestedSequence = requestedSegmentSequence;
             long seekElapsedMs = seekState == null ? C.TIME_UNSET : seekState.getSeekElapsedRealtimeMs();
             HlsDiagnostics.log("SEGMENT_REQUEST dataType=" + dataType + " uri=" + safeUri(dataSpec.uri)
@@ -1407,6 +1642,41 @@ final class CatchupHlsRecovery {
                                 + " bytes=" + expectedLength);
                         return expectedLength;
                     }
+                }
+            }
+            // Only 45-75 second catch-up playlists use the bounded multi-segment disk cache.
+            if (dataType == C.DATA_TYPE_MEDIA && requestedSegmentSequence != null
+                    && dataSpec.position >= 0L
+                    && controller.isSixtySecondCatchupSegment(requestedSegmentSequence)) {
+                Catchup60sDiskCache.CacheEntry diskEntry =
+                        controller.getCachedSixtySecondSegment(requestedSegmentSequence);
+                if (diskEntry != null && dataSpec.position < diskEntry.length) {
+                    cachedSixtySecondInput = new FileInputStream(diskEntry.file);
+                    long skipped = 0L;
+                    while (skipped < dataSpec.position) {
+                        long count = cachedSixtySecondInput.skip(dataSpec.position - skipped);
+                        if (count <= 0L) break;
+                        skipped += count;
+                    }
+                    if (skipped == dataSpec.position) {
+                        long available = diskEntry.length - dataSpec.position;
+                        cachedSixtySecondRemaining = dataSpec.length == C.LENGTH_UNSET
+                                ? available : Math.min(available, dataSpec.length);
+                        servingSixtySecondDiskCache = cachedSixtySecondRemaining > 0L;
+                        if (servingSixtySecondDiskCache) {
+                            expectedLength = cachedSixtySecondRemaining;
+                            HlsDiagnostics.log("CATCHUP_60S_DISK_CACHE_HIT sequence="
+                                    + requestedSegmentSequence + " position=" + dataSpec.position
+                                    + " bytes=" + cachedSixtySecondRemaining
+                                    + " codec=" + diskEntry.codec
+                                    + " keyframes=" + diskEntry.keyframes.size());
+                            controller.probeSixtySecondRangeSupport(
+                                    dataSpec.uri, requestedSegmentSequence, diskEntry);
+                            return cachedSixtySecondRemaining;
+                        }
+                    }
+                    try { cachedSixtySecondInput.close(); } catch (IOException ignored) {}
+                    cachedSixtySecondInput = null;
                 }
             }
             return openWithRecovery(dataSpec);
@@ -1566,19 +1836,41 @@ final class CatchupHlsRecovery {
                 catchupSegmentCapture = null;
                 catchupSegmentCaptureSequence = null;
             }
+            if (catchup60sDiskCapture != null
+                    && (!sequence.equals(catchup60sDiskCaptureSequence)
+                        || currentSpec.position != bytesRead)) {
+                controller.abortSixtySecondCapture(catchup60sDiskCapture);
+                catchup60sDiskCapture = null;
+                catchup60sDiskCaptureSequence = null;
+            }
             if (bytesRead != 0L || currentSpec.position != 0L) return;
             int initialCapacity = openedLength > 0L
                     ? (int) Math.min(openedLength, 64L * 1024L) : 8192;
             catchupSegmentCapture = new ByteArrayOutputStream(initialCapacity);
             catchupSegmentCaptureSequence = sequence;
+            if (controller.isSixtySecondCatchupSegment(sequence)) {
+                catchup60sDiskCapture = controller.beginSixtySecondCapture(sequence);
+                if (catchup60sDiskCapture != null) {
+                    catchup60sDiskCaptureSequence = sequence;
+                }
+            }
         }
 
-        private void finishCatchupSegmentCapture() {
-            if (catchupSegmentCapture == null || catchupSegmentCaptureSequence == null) return;
-            byte[] completeSegment = catchupSegmentCapture.toByteArray();
-            if (completeSegment.length == bytesRead
-                    && completeSegment.length <= 12 * 1024 * 1024) {
-                controller.cacheCatchupSegment(catchupSegmentCaptureSequence, completeSegment);
+        private void finishCatchupSegmentCapture() throws IOException {
+            if (catchupSegmentCapture != null && catchupSegmentCaptureSequence != null) {
+                byte[] completeSegment = catchupSegmentCapture.toByteArray();
+                if (completeSegment.length == bytesRead
+                        && completeSegment.length <= 12 * 1024 * 1024) {
+                    controller.cacheCatchupSegment(catchupSegmentCaptureSequence, completeSegment);
+                }
+            }
+            if (catchup60sDiskCapture != null) {
+                Long sequence = catchup60sDiskCaptureSequence != null
+                        ? catchup60sDiskCaptureSequence : requestedSegmentSequence;
+                Uri segmentUri = segmentBaseSpec == null ? null : segmentBaseSpec.uri;
+                controller.finishSixtySecondCapture(catchup60sDiskCapture, sequence, segmentUri);
+                catchup60sDiskCapture = null;
+                catchup60sDiskCaptureSequence = null;
             }
             catchupSegmentCapture = null;
             catchupSegmentCaptureSequence = null;
@@ -1694,6 +1986,28 @@ final class CatchupHlsRecovery {
 
         @Override
         public int read(byte[] buffer, int offset, int length) throws IOException {
+            if (servingSixtySecondDiskCache) {
+                throwIfSuperseded();
+                if (cachedSixtySecondRemaining <= 0L) {
+                    if (!completionLogged) {
+                        completionLogged = true;
+                        HlsDiagnostics.log("CATCHUP_60S_DISK_CACHE_READ_COMPLETE sequence="
+                                + requestedSegmentSequence + " bytesRead=" + bytesRead);
+                    }
+                    return C.RESULT_END_OF_INPUT;
+                }
+                int requested = (int) Math.min((long) length, cachedSixtySecondRemaining);
+                int count = cachedSixtySecondInput.read(buffer, offset, requested);
+                if (count < 0) throw new EOFException("60-second HLS disk cache file was truncated");
+                cachedSixtySecondRemaining -= count;
+                bytesRead += count;
+                if (cachedSixtySecondRemaining == 0L && !completionLogged) {
+                    completionLogged = true;
+                    HlsDiagnostics.log("CATCHUP_60S_DISK_CACHE_READ_COMPLETE sequence="
+                            + requestedSegmentSequence + " bytesRead=" + bytesRead);
+                }
+                return count;
+            }
             if (servingCachedSegment) {
                 throwIfSuperseded();
                 if (cachedReadPosition >= cachedReadLimit) return C.RESULT_END_OF_INPUT;
@@ -1723,6 +2037,12 @@ final class CatchupHlsRecovery {
                                 catchupSegmentCapture = null;
                                 catchupSegmentCaptureSequence = null;
                             }
+                        }
+                        if (catchup60sDiskCapture != null
+                                && !controller.writeSixtySecondCapture(
+                                        catchup60sDiskCapture, buffer, offset, count)) {
+                            catchup60sDiskCapture = null;
+                            catchup60sDiskCaptureSequence = null;
                         }
                         bytesRead += count;
                     } else if (count == C.RESULT_END_OF_INPUT) {
@@ -1761,13 +2081,14 @@ final class CatchupHlsRecovery {
 
         @Override
         public Uri getUri() {
-            return servingCachedSegment ? segmentBaseSpec.uri : upstream.getUri();
+            return (servingCachedSegment || servingSixtySecondDiskCache)
+                    ? segmentBaseSpec.uri : upstream.getUri();
         }
 
         @Override
         public Map<String, List<String>> getResponseHeaders() {
-            return servingCachedSegment ? java.util.Collections.emptyMap()
-                    : upstream.getResponseHeaders();
+            return (servingCachedSegment || servingSixtySecondDiskCache)
+                    ? java.util.Collections.emptyMap() : upstream.getResponseHeaders();
         }
 
         @Override
@@ -1784,6 +2105,17 @@ final class CatchupHlsRecovery {
                         + (seekState == null ? requestSeekGeneration : seekState.getSeekGeneration())
                         + " completed=false");
             }
+            if (catchup60sDiskCapture != null) {
+                controller.abortSixtySecondCapture(catchup60sDiskCapture);
+                catchup60sDiskCapture = null;
+                catchup60sDiskCaptureSequence = null;
+            }
+            if (cachedSixtySecondInput != null) {
+                try { cachedSixtySecondInput.close(); } catch (IOException ignored) {}
+                cachedSixtySecondInput = null;
+            }
+            cachedSixtySecondRemaining = 0L;
+            servingSixtySecondDiskCache = false;
             segmentBaseSpec = null;
             bytesRead = 0L;
             expectedLength = C.LENGTH_UNSET;
