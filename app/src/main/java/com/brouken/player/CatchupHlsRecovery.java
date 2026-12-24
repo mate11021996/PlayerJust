@@ -294,6 +294,7 @@ final class CatchupHlsRecovery {
         private byte[] cachedCatchupSegmentBytes;
         private final Catchup60sDiskCache catchup60sDiskCache;
         private boolean rangeProbeAttempted;
+        private boolean rangeProbeNoIndexLogged;
 
         private static final class PlaylistSnapshot {
             final long version;
@@ -857,8 +858,16 @@ final class CatchupHlsRecovery {
             final long probeOffset = entry == null ? -1L : entry.getProbeOffset();
             synchronized (this) {
                 if (rangeProbeAttempted || !enableCatchupOutagePortalRefresh
-                        || segmentUri == null || probeOffset <= 0L
-                        || playlistDataSourceFactory == null) return;
+                        || segmentUri == null || playlistDataSourceFactory == null) return;
+                if (probeOffset <= 0L) {
+                    if (!rangeProbeNoIndexLogged) {
+                        rangeProbeNoIndexLogged = true;
+                        HlsDiagnostics.log("CATCHUP_60S_HTTP_RANGE_PROBE_SKIPPED"
+                                + " reason=no_usable_H264_HEVC_keyframe_index"
+                                + " sequence=" + sequence);
+                    }
+                    return;
+                }
                 rangeProbeAttempted = true;
                 factory = playlistDataSourceFactory;
             }
@@ -2130,6 +2139,20 @@ final class CatchupHlsRecovery {
             catchupSegmentCapture = null;
             catchupSegmentCaptureSequence = null;
             upstream.close();
+            // The one-time Range capability check runs only after a complete cached
+            // 60-second segment has finished and the playback request is closed.
+            if (completionLogged && dataType == C.DATA_TYPE_MEDIA
+                    && !servingCachedSegment && !servingSixtySecondDiskCache
+                    && requestedSegmentSequence != null && segmentBaseSpec != null) {
+                Catchup60sDiskCache.CacheEntry entry =
+                        controller.getCachedSixtySecondSegment(requestedSegmentSequence);
+                if (entry != null) {
+                    Uri probeUri = controller.getCurrentSegmentUri(requestedSegmentSequence);
+                    if (probeUri == null) probeUri = segmentBaseSpec.uri;
+                    controller.probeSixtySecondRangeSupport(
+                            probeUri, requestedSegmentSequence, entry);
+                }
+            }
         }
     }
 

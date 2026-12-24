@@ -1,12 +1,13 @@
 package com.brouken.player;
 
 import java.io.BufferedWriter;
+import java.io.BufferedInputStream;
+import java.io.DataInputStream;
 import java.io.File;
 import java.io.FileOutputStream;
 import java.io.FileInputStream;
 import java.io.IOException;
 import java.io.OutputStreamWriter;
-import java.io.RandomAccessFile;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.util.ArrayList;
@@ -298,8 +299,9 @@ final class Catchup60sDiskCache {
     private static IndexResult indexTransportStream(File file) {
         List<Keyframe> keyframes = new ArrayList<>();
         String codec = "UNKNOWN";
-        try (RandomAccessFile input = new RandomAccessFile(file, "r")) {
-            long length = input.length();
+        try (DataInputStream input = new DataInputStream(new BufferedInputStream(
+                new FileInputStream(file), 64 * 1024))) {
+            long length = file.length();
             if (length < TS_PACKET_SIZE * 4L) return new IndexResult(codec, keyframes);
 
             int pmtPid = -1;
@@ -345,7 +347,7 @@ final class Catchup60sDiskCache {
                 }
 
                 if (payloadStart) {
-                    if (pes != null && containsRandomAccessPicture(pes.toByteArray(), streamType)) {
+                    if (pes != null && containsRandomAccessPicture(pes, streamType)) {
                         long relativeMs = relativePtsMillis(pesPts, firstPts);
                         if (relativeMs >= 0L && keyframes.size() < MAX_INDEX_ENTRIES) {
                             keyframes.add(new Keyframe(pesOffset, relativeMs));
@@ -371,7 +373,7 @@ final class Catchup60sDiskCache {
                 }
             }
 
-            if (pes != null && containsRandomAccessPicture(pes.toByteArray(), streamType)) {
+            if (pes != null && containsRandomAccessPicture(pes, streamType)) {
                 long relativeMs = relativePtsMillis(pesPts, firstPts);
                 if (relativeMs >= 0L && keyframes.size() < MAX_INDEX_ENTRIES) {
                     keyframes.add(new Keyframe(pesOffset, relativeMs));
@@ -444,20 +446,22 @@ final class Catchup60sDiskCache {
         return delta / 90L;
     }
 
-    private static boolean containsRandomAccessPicture(byte[] pes, int streamType) {
-        if (pes == null || pes.length < 8) return false;
+    private static boolean containsRandomAccessPicture(ByteArrayOutputStreamPes pes, int streamType) {
+        if (pes == null || pes.size() < 8) return false;
+        byte[] data = pes.buffer();
+        int length = pes.size();
         int start = 9;
-        if (pes.length > 8) start = Math.min(pes.length, 9 + (pes[8] & 0xff));
-        for (int i = start; i + 4 < pes.length; i++) {
+        if (length > 8) start = Math.min(length, 9 + (data[8] & 0xff));
+        for (int i = start; i + 4 < length; i++) {
             int nalOffset = -1;
-            if (pes[i] == 0 && pes[i + 1] == 0 && pes[i + 2] == 1) {
+            if (data[i] == 0 && data[i + 1] == 0 && data[i + 2] == 1) {
                 nalOffset = i + 3;
-            } else if (i + 4 < pes.length && pes[i] == 0 && pes[i + 1] == 0
-                    && pes[i + 2] == 0 && pes[i + 3] == 1) {
+            } else if (i + 4 < length && data[i] == 0 && data[i + 1] == 0
+                    && data[i + 2] == 0 && data[i + 3] == 1) {
                 nalOffset = i + 4;
             }
-            if (nalOffset < 0 || nalOffset >= pes.length) continue;
-            int firstByte = pes[nalOffset] & 0xff;
+            if (nalOffset < 0 || nalOffset >= length) continue;
+            int firstByte = data[nalOffset] & 0xff;
             if (streamType == 0x1b && (firstByte & 0x1f) == 5) return true;
             if (streamType == 0x24) {
                 int nalType = (firstByte >> 1) & 0x3f;
@@ -485,6 +489,10 @@ final class Catchup60sDiskCache {
 
         int size() {
             return size;
+        }
+
+        byte[] buffer() {
+            return bytes;
         }
 
         byte[] toByteArray() {
