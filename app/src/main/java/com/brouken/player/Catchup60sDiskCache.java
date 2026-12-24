@@ -503,7 +503,8 @@ final class Catchup60sDiskCache {
                             streamType = info.streamType;
                             codec = info.codec;
                             pmtFound = true;
-                            byte[] syntheticPat = buildSyntheticPatPacket(pmtPid);
+                            byte[] syntheticPat = buildSyntheticPatPacket(pmtPid,
+                                    ((section[3] & 0xff) << 8) | (section[4] & 0xff));
                             if (syntheticPat != null) {
                                 rangePrefix = concatenatePackets(
                                         java.util.Collections.singletonList(syntheticPat), pmtPackets);
