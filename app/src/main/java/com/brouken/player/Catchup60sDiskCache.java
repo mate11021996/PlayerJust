@@ -420,7 +420,7 @@ final class Catchup60sDiskCache {
         byte[] rangePrefix = null;
         int pmtPid = -1, pmtProgramNumber = -1, pcrPid = -1, videoPid = -1, streamType = -1;
         int audioPid = -1, audioPidCount = 0, audioStreamType = -1;
-        int pmtCandidatePackets = 0;
+        int pmtCandidatePackets = 0, pmtDirectSections = 0;
         String codec = "UNKNOWN";
         boolean patFound = false, pmtFound = false, pmtSeen = false;
         boolean syntheticPatUsed = false, syntheticPmtUsed = false;
@@ -482,7 +482,19 @@ final class Catchup60sDiskCache {
                         if (parsedProgram > 0) pmtProgramNumber = parsedProgram;
                     }
                     if (pmtPackets.size() < 16) pmtPackets.add(packet.clone());
-                    for (byte[] section : pmtAssembler.consume(packet, payloadOffset, payloadStart)) {
+                    byte[] directPmtSection = payloadStart
+                            ? extractCompletePsiSection(packet, payloadOffset, 0x02) : null;
+                    List<byte[]> pmtSections = pmtAssembler.consume(packet, payloadOffset, payloadStart);
+                    if (pmtSections.isEmpty() && directPmtSection != null) {
+                        pmtAssembler.discardPartialAfterDirectSection();
+                        pmtSections = java.util.Collections.singletonList(directPmtSection);
+                        pmtDirectSections++;
+                    }
+                    if (pmtCandidatePackets <= 8) {
+                        HlsDiagnostics.log("CATCHUP_60S_PMT_PACKET_SAMPLE "
+                                + describePsiPacket(packet, payloadOffset, payloadStart, directPmtSection != null));
+                    }
+                    for (byte[] section : pmtSections) {
                         PmtInfo info = parsePmtVideoStream(section);
                         if (info == null) continue;
                         pmtSeen = true;
@@ -519,7 +531,18 @@ final class Catchup60sDiskCache {
                     int parsedProgram = readPmtProgramNumber(packet, payloadOffset);
                     if (parsedProgram > 0) pmtProgramNumber = parsedProgram;
                     if (pmtPackets.size() < 16) pmtPackets.add(packet.clone());
-                    for (byte[] section : pmtAssembler.consume(packet, payloadOffset, true)) {
+                    byte[] directPmtSection = extractCompletePsiSection(packet, payloadOffset, 0x02);
+                    List<byte[]> pmtSections = pmtAssembler.consume(packet, payloadOffset, true);
+                    if (pmtSections.isEmpty() && directPmtSection != null) {
+                        pmtAssembler.discardPartialAfterDirectSection();
+                        pmtSections = java.util.Collections.singletonList(directPmtSection);
+                        pmtDirectSections++;
+                    }
+                    if (pmtCandidatePackets <= 8) {
+                        HlsDiagnostics.log("CATCHUP_60S_PMT_PACKET_SAMPLE "
+                                + describePsiPacket(packet, payloadOffset, true, directPmtSection != null));
+                    }
+                    for (byte[] section : pmtSections) {
                         PmtInfo info = parsePmtVideoStream(section);
                         if (info == null) continue;
                         pmtSeen = true;
@@ -619,6 +642,7 @@ final class Catchup60sDiskCache {
                 + " pmtPid=" + pmtPid
                 + " pmtProgramNumber=" + pmtProgramNumber
                 + " pmtCandidatePackets=" + pmtCandidatePackets
+                + " pmtDirectSections=" + pmtDirectSections
                 + " pmtSections=" + pmtAssembler.completedSections
                 + " pmtContinuityErrors=" + pmtAssembler.continuityErrors
                 + " pmtPartialBytes=" + pmtAssembler.partialBytes()
@@ -676,6 +700,65 @@ final class Catchup60sDiskCache {
         }
         return new IndexResult(codec, keyframes, syncOffset, rangePrefix, pmtPid,
                 videoPid, streamType, audioPid, audioPidCount, packetsScanned, reason);
+    }
+
+    /**
+     * Extracts a complete PSI section that is wholly present in this TS packet.
+     * This is a conservative fast path for short PAT/PMT sections; split sections
+     * continue through PsiSectionAssembler. A valid MPEG-2 PSI CRC is mandatory.
+     */
+    private static byte[] extractCompletePsiSection(byte[] packet, int payloadOffset, int tableId) {
+        if (packet == null || payloadOffset < 0 || payloadOffset + 4 > TS_PACKET_SIZE
+                || (packet[1] & 0x40) == 0) return null;
+        int pointer = packet[payloadOffset] & 0xff;
+        int sectionStart = payloadOffset + 1 + pointer;
+        if (sectionStart < payloadOffset + 1 || sectionStart + 3 > TS_PACKET_SIZE
+                || (packet[sectionStart] & 0xff) != tableId) return null;
+        int sectionLength = ((packet[sectionStart + 1] & 0x0f) << 8)
+                | (packet[sectionStart + 2] & 0xff);
+        int total = 3 + sectionLength;
+        if (total < 8 || total > 1024 || sectionStart + total > TS_PACKET_SIZE) return null;
+        byte[] section = new byte[total];
+        System.arraycopy(packet, sectionStart, section, 0, total);
+        return mpeg2Crc32(section, 0, section.length) == 0L ? section : null;
+    }
+
+    private static String describePsiPacket(byte[] packet, int payloadOffset,
+            boolean payloadStart, boolean directCrcValid) {
+        if (packet == null || payloadOffset < 0 || payloadOffset >= TS_PACKET_SIZE) {
+            return "invalidPacket=true";
+        }
+        int adaptationControl = (packet[3] >> 4) & 3;
+        int adaptationLength = adaptationControl == 3 || adaptationControl == 2
+                ? packet[4] & 0xff : 0;
+        int payloadBytes = TS_PACKET_SIZE - payloadOffset;
+        int pointer = payloadStart && payloadBytes > 0 ? packet[payloadOffset] & 0xff : -1;
+        int sectionStart = payloadStart && pointer >= 0 ? payloadOffset + 1 + pointer : -1;
+        int tableId = sectionStart >= 0 && sectionStart < TS_PACKET_SIZE
+                ? packet[sectionStart] & 0xff : -1;
+        int sectionLength = sectionStart >= 0 && sectionStart + 3 <= TS_PACKET_SIZE
+                ? ((packet[sectionStart + 1] & 0x0f) << 8)
+                    | (packet[sectionStart + 2] & 0xff) : -1;
+        StringBuilder sample = new StringBuilder();
+        if (sectionStart >= 0 && sectionStart < TS_PACKET_SIZE) {
+            int end = Math.min(TS_PACKET_SIZE, sectionStart + 32);
+            for (int i = sectionStart; i < end; i++) {
+                if (sample.length() > 0) sample.append(':');
+                sample.append(String.format(java.util.Locale.US, "%02X", packet[i] & 0xff));
+            }
+        }
+        return "cc=" + (packet[3] & 0x0f)
+                + " pusi=" + payloadStart
+                + " adaptationControl=" + adaptationControl
+                + " adaptationLength=" + adaptationLength
+                + " payloadOffset=" + payloadOffset
+                + " payloadBytes=" + payloadBytes
+                + " pointerField=" + pointer
+                + " sectionOffset=" + sectionStart
+                + " tableId=" + tableId
+                + " sectionLength=" + sectionLength
+                + " completeSectionCrcValid=" + directCrcValid
+                + " sectionHeadHex=" + sample;
     }
 
     private static boolean startsPsiSection(byte[] packet, int payloadOffset, int tableId) {
@@ -1087,6 +1170,10 @@ final class Catchup60sDiskCache {
         }
         int partialBytes(){return size;}
         int expectedBytes(){return size<3?-1:3+(((partial[1]&0x0f)<<8)|(partial[2]&0xff));}
+        void discardPartialAfterDirectSection() {
+            if (size > 0) droppedPartials++;
+            size = 0;
+        }
         private void append(byte[] source,int start,int end,List<byte[]> out,boolean allowNext) {
             int p=start;
             while(p<end) {
