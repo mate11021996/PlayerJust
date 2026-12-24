@@ -1107,7 +1107,11 @@ final class Catchup60sDiskCache {
                     byte[] section=new byte[size];System.arraycopy(partial,0,section,0,size);
                     out.add(section);completedSections++;size=0;
                     if(!allowNext)return;
-                } else return;
+                } else if(!allowNext) {
+                    return;
+                }
+                // With payloadStart, the same TS packet may contain the rest of this
+                // section and additional PSI bytes. Keep consuming while allowed.
             }
         }
     }
