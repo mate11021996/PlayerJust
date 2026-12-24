@@ -932,9 +932,18 @@ final class CatchupHlsRecovery {
                 if (probeOffset <= 0L) {
                     if (!rangeProbeNoIndexLogged) {
                         rangeProbeNoIndexLogged = true;
+                        boolean hasKeyframes = entry != null && entry.hasKeyframeIndex();
+                        String skipReason = hasKeyframes
+                                ? "decoder_psi_prefix_unavailable"
+                                : "no_usable_supported_video_keyframe_index";
                         HlsDiagnostics.log("CATCHUP_60S_HTTP_RANGE_PROBE_SKIPPED"
-                                + " reason=no_usable_supported_video_keyframe_index"
-                                + " sequence=" + sequence);
+                                + " reason=" + skipReason
+                                + " sequence=" + sequence
+                                + " codec=" + (entry == null ? "UNKNOWN" : entry.codec)
+                                + " videoPid=" + (entry == null ? -1 : entry.videoPid)
+                                + " keyframes=" + (entry == null ? 0 : entry.keyframes.size())
+                                + " prefixBytes=" + (entry == null || entry.rangePrefix == null
+                                    ? 0 : entry.rangePrefix.length));
                     }
                     return;
                 }
