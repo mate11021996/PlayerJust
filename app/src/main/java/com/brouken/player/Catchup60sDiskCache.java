@@ -385,6 +385,8 @@ final class Catchup60sDiskCache {
             writer.write("rangePrefixBytes="
                     + (index.rangePrefix == null ? 0 : index.rangePrefix.length));
             writer.newLine();
+            writer.write("keyframeCount=" + index.keyframes.size());
+            writer.newLine();
             for (Keyframe keyframe : index.keyframes) {
                 writer.write(keyframe.offset + "," + keyframe.timeMs);
                 writer.newLine();
