@@ -890,7 +890,15 @@ final class CatchupHlsRecovery {
                         + " firstKeyframeTimeMs=" + (entry.keyframes.isEmpty()
                             ? -1L : entry.keyframes.get(0).timeMs)
                         + " independentTag=" + independentTag
-                        + " independentStartVerified=" + entry.hasIndependentStartKeyframe());
+                        + " independentStartVerified=" + entry.hasIndependentStartKeyframe()
+                        + " syncOffset=" + entry.syncOffset
+                        + " pmtPid=" + entry.pmtPid
+                        + " videoPid=" + entry.videoPid
+                        + " streamType=" + entry.streamType
+                        + " audioPidCount=" + entry.audioPidCount
+                        + " packetsScanned=" + entry.packetsScanned
+                        + " rangePrefixBytes=" + (entry.rangePrefix == null ? 0 : entry.rangePrefix.length)
+                        + " indexReason=" + entry.indexReason);
             } catch (IOException error) {
                 HlsDiagnostics.log("CATCHUP_60S_DISK_CACHE_FINISH_FAILED reason="
                         + error.getClass().getSimpleName());
@@ -912,7 +920,7 @@ final class CatchupHlsRecovery {
                     if (!rangeProbeNoIndexLogged) {
                         rangeProbeNoIndexLogged = true;
                         HlsDiagnostics.log("CATCHUP_60S_HTTP_RANGE_PROBE_SKIPPED"
-                                + " reason=no_usable_H264_HEVC_keyframe_index"
+                                + " reason=no_usable_supported_video_keyframe_index"
                                 + " sequence=" + sequence);
                     }
                     return;
@@ -922,6 +930,7 @@ final class CatchupHlsRecovery {
             }
             Thread probeThread = new Thread(() -> {
                 DataSource probe = factory.createDataSource();
+                boolean verifiedRange = false;
                 try {
                     DataSpec rangeSpec = new DataSpec.Builder()
                             .setUri(segmentUri)
@@ -935,6 +944,7 @@ final class CatchupHlsRecovery {
                     boolean verified = contentRange != null
                             && contentRange.toLowerCase(java.util.Locale.ROOT)
                                 .startsWith("bytes " + probeOffset + "-");
+                    verifiedRange = verified;
                     if (verified && responseUri != null && responseUri.getHost() != null) {
                         rangeVerifiedHost = responseUri.getHost();
                         rangeSupportVerified = true;
@@ -953,6 +963,11 @@ final class CatchupHlsRecovery {
                     HlsDiagnostics.log("CATCHUP_60S_HTTP_RANGE_PROBE_FAILED sequence=" + sequence
                             + " reason=" + error.getClass().getSimpleName());
                 } finally {
+                    if (!verifiedRange) {
+                        synchronized (RecoveryController.this) {
+                            rangeProbeAttempted = false;
+                        }
+                    }
                     closeQuietly(probe);
                 }
             }, "Catchup60sRangeProbe");
@@ -1774,7 +1789,18 @@ final class CatchupHlsRecovery {
 
             Catchup60sDiskCache.CacheEntry entry =
                     controller.getCachedSixtySecondSegment(requestedSegmentSequence);
-            if (entry == null || !entry.hasKeyframeIndex()) return false;
+            if (entry == null) {
+                HlsDiagnostics.log("CATCHUP_60S_KEYFRAME_RANGE_SKIPPED sequence="
+                        + requestedSegmentSequence + " reason=segment_not_cached_yet");
+                return false;
+            }
+            if (!entry.hasKeyframeIndex()) {
+                HlsDiagnostics.log("CATCHUP_60S_KEYFRAME_RANGE_SKIPPED sequence="
+                        + requestedSegmentSequence + " reason=index_not_usable"
+                        + " codec=" + entry.codec + " keyframes=" + entry.keyframes.size()
+                        + " indexReason=" + entry.indexReason);
+                return false;
+            }
 
             long segmentStartMs =
                     controller.getSixtySecondSegmentStartTimeMs(requestedSegmentSequence);
@@ -1819,6 +1845,14 @@ final class CatchupHlsRecovery {
             } catch (IOException error) {
                 closeQuietly(upstream);
                 transientRetryIndex = 0;
+                servingKeyframeRange = false;
+                keyframeRangePrefix = null;
+                keyframeRangePrefixPosition = 0;
+                keyframeRangeStartOffset = 0L;
+                keyframeRangeRemoteBytesRead = 0L;
+                expectedLength = C.LENGTH_UNSET;
+                bytesRead = 0L;
+                segmentBaseSpec = dataSpec;
                 HlsDiagnostics.log("CATCHUP_60S_KEYFRAME_RANGE_FALLBACK sequence="
                         + requestedSegmentSequence + " reason=range_open_failed"
                         + " error=" + error.getClass().getSimpleName());
@@ -1830,6 +1864,14 @@ final class CatchupHlsRecovery {
                     responseUri, upstream.getResponseHeaders(), keyframe.offset)) {
                 closeQuietly(upstream);
                 transientRetryIndex = 0;
+                servingKeyframeRange = false;
+                keyframeRangePrefix = null;
+                keyframeRangePrefixPosition = 0;
+                keyframeRangeStartOffset = 0L;
+                keyframeRangeRemoteBytesRead = 0L;
+                expectedLength = C.LENGTH_UNSET;
+                bytesRead = 0L;
+                segmentBaseSpec = dataSpec;
                 HlsDiagnostics.log("CATCHUP_60S_KEYFRAME_RANGE_FALLBACK sequence="
                         + requestedSegmentSequence + " reason=HTTP_206_not_verified"
                         + " responseUri=" + safeUri(responseUri));
