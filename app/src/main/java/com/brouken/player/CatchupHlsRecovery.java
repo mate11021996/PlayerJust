@@ -295,6 +295,8 @@ final class CatchupHlsRecovery {
         private final Catchup60sDiskCache catchup60sDiskCache;
         private boolean rangeProbeAttempted;
         private boolean rangeProbeNoIndexLogged;
+        private volatile boolean rangeSupportVerified;
+        private volatile String rangeVerifiedHost;
 
         private static final class PlaylistSnapshot {
             final long version;
@@ -799,6 +801,53 @@ final class CatchupHlsRecovery {
             return catchup60sDiskCache == null ? null : catchup60sDiskCache.get(key);
         }
 
+        synchronized long getSixtySecondSegmentStartTimeMs(Long sequence) {
+            if (sequence == null || latestPlaylistSnapshot == null
+                    || !latestPlaylistSnapshot.sixtySecondSegments) {
+                return C.TIME_UNSET;
+            }
+            long startMs = 0L;
+            for (Map.Entry<Long, Long> entry
+                    : latestPlaylistSnapshot.segmentDurationsMs.entrySet()) {
+                if (entry.getKey() != null && entry.getKey().longValue() == sequence.longValue()) {
+                    return startMs;
+                }
+                if (entry.getValue() == null || entry.getValue() <= 0L) return C.TIME_UNSET;
+                startMs += entry.getValue();
+            }
+            return C.TIME_UNSET;
+        }
+
+        synchronized long getSixtySecondSegmentDurationMs(Long sequence) {
+            if (sequence == null || latestPlaylistSnapshot == null) return C.TIME_UNSET;
+            Long duration = latestPlaylistSnapshot.segmentDurationsMs.get(sequence);
+            return duration == null ? C.TIME_UNSET : duration;
+        }
+
+        synchronized boolean canUseSixtySecondKeyframeRange(Uri segmentUri, Long sequence) {
+            if (!isSixtySecondCatchupSegment(sequence)) return false;
+            PlaylistSnapshot snapshot = latestPlaylistSnapshot;
+            if (snapshot == null || snapshot.encrypted || snapshot.fmp4) return false;
+            // Never byte-seek the current appendable tail. Its size may still grow
+            // while Media3 is reading it, so the existing growing-tail path owns it.
+            return !isGrowingCatchupLastSegment(segmentUri, sequence);
+        }
+
+        boolean hasVerifiedSixtySecondRangeSupport() {
+            return rangeSupportVerified && rangeVerifiedHost != null;
+        }
+
+        boolean isVerifiedSixtySecondRangeResponse(
+                Uri responseUri, Map<String, List<String>> headers, long offset) {
+            String host = responseUri == null ? null : responseUri.getHost();
+            String contentRange = getHeaderValue(headers, "Content-Range");
+            return rangeSupportVerified && host != null && rangeVerifiedHost != null
+                    && rangeVerifiedHost.equalsIgnoreCase(host)
+                    && contentRange != null
+                    && contentRange.toLowerCase(java.util.Locale.ROOT)
+                        .startsWith("bytes " + offset + "-");
+        }
+
         synchronized Catchup60sDiskCache.Capture beginSixtySecondCapture(Long sequence) {
             String key = getSixtySecondCacheKey(sequence);
             if (catchup60sDiskCache == null || key == null) return null;
@@ -880,13 +929,19 @@ final class CatchupHlsRecovery {
                             .setLength(188L)
                             .build();
                     long responseLength = probe.open(rangeSpec);
+                    Uri responseUri = probe.getUri();
                     String contentRange = getHeaderValue(probe.getResponseHeaders(), "Content-Range");
                     String acceptRanges = getHeaderValue(probe.getResponseHeaders(), "Accept-Ranges");
                     boolean verified = contentRange != null
                             && contentRange.toLowerCase(java.util.Locale.ROOT)
                                 .startsWith("bytes " + probeOffset + "-");
+                    if (verified && responseUri != null && responseUri.getHost() != null) {
+                        rangeVerifiedHost = responseUri.getHost();
+                        rangeSupportVerified = true;
+                    }
                     HlsDiagnostics.log("CATCHUP_60S_HTTP_RANGE_PROBE sequence=" + sequence
                             + " offset=" + probeOffset + " verified206=" + verified
+                            + " responseHost=" + (responseUri == null ? "missing" : responseUri.getHost())
                             + " contentRange=" + (contentRange == null ? "missing" : contentRange)
                             + " acceptRanges=" + (acceptRanges == null ? "missing" : acceptRanges)
                             + " responseLength=" + responseLength);
@@ -1523,6 +1578,11 @@ final class CatchupHlsRecovery {
         private FileInputStream cachedSixtySecondInput;
         private long cachedSixtySecondRemaining;
         private boolean servingSixtySecondDiskCache;
+        private boolean servingKeyframeRange;
+        private byte[] keyframeRangePrefix;
+        private int keyframeRangePrefixPosition;
+        private long keyframeRangeStartOffset;
+        private long keyframeRangeRemoteBytesRead;
 
         SegmentRetryDataSource(DataSource upstream, RecoveryController controller, int dataType,
                                 SeekAwareLoadControl seekState) {
@@ -1608,6 +1668,11 @@ final class CatchupHlsRecovery {
             }
             cachedSixtySecondRemaining = 0L;
             servingSixtySecondDiskCache = false;
+            servingKeyframeRange = false;
+            keyframeRangePrefix = null;
+            keyframeRangePrefixPosition = 0;
+            keyframeRangeStartOffset = 0L;
+            keyframeRangeRemoteBytesRead = 0L;
             catchup60sDiskCapture = null;
             catchup60sDiskCaptureSequence = null;
             Long requestedSequence = requestedSegmentSequence;
@@ -1628,6 +1693,10 @@ final class CatchupHlsRecovery {
                         + " targetPositionMs=" + targetPositionMs
                         + " seekElapsedMs=" + seekElapsedMs
                         + " selector=Media3_HLS");
+            }
+
+            if (openSixtySecondKeyframeRangeIfAvailable(dataSpec)) {
+                return expectedLength;
             }
 
             // Reuse a fully downloaded catch-up segment when Media3 later seeks back
@@ -1689,6 +1758,102 @@ final class CatchupHlsRecovery {
                 }
             }
             return openWithRecovery(dataSpec);
+        }
+
+        private boolean openSixtySecondKeyframeRangeIfAvailable(DataSpec dataSpec)
+                throws IOException {
+            if (dataType != C.DATA_TYPE_MEDIA || !controller.isCatchupHlsPlayback()
+                    || requestedSegmentSequence == null || dataSpec.position != 0L
+                    || dataSpec.length != C.LENGTH_UNSET || !isCurrentSeekTargetRequest()
+                    || targetPositionMs == C.TIME_UNSET
+                    || !controller.canUseSixtySecondKeyframeRange(
+                            dataSpec.uri, requestedSegmentSequence)
+                    || !controller.hasVerifiedSixtySecondRangeSupport()) {
+                return false;
+            }
+
+            Catchup60sDiskCache.CacheEntry entry =
+                    controller.getCachedSixtySecondSegment(requestedSegmentSequence);
+            if (entry == null || !entry.hasKeyframeIndex()) return false;
+
+            long segmentStartMs =
+                    controller.getSixtySecondSegmentStartTimeMs(requestedSegmentSequence);
+            long segmentDurationMs =
+                    controller.getSixtySecondSegmentDurationMs(requestedSegmentSequence);
+            if (segmentStartMs == C.TIME_UNSET || segmentDurationMs == C.TIME_UNSET) {
+                HlsDiagnostics.log("CATCHUP_60S_KEYFRAME_RANGE_SKIPPED sequence="
+                        + requestedSegmentSequence + " reason=segment_timing_unavailable");
+                return false;
+            }
+            long targetInSegmentMs = targetPositionMs - segmentStartMs;
+            if (targetInSegmentMs < 0L || targetInSegmentMs >= segmentDurationMs) {
+                HlsDiagnostics.log("CATCHUP_60S_KEYFRAME_RANGE_SKIPPED sequence="
+                        + requestedSegmentSequence + " reason=seek_target_outside_segment"
+                        + " targetInSegmentMs=" + targetInSegmentMs
+                        + " segmentDurationMs=" + segmentDurationMs);
+                return false;
+            }
+
+            Catchup60sDiskCache.Keyframe keyframe =
+                    entry.findPreviousKeyframe(targetInSegmentMs);
+            if (keyframe == null) {
+                HlsDiagnostics.log("CATCHUP_60S_KEYFRAME_RANGE_SKIPPED sequence="
+                        + requestedSegmentSequence + " reason=no_nearby_preceding_keyframe"
+                        + " targetInSegmentMs=" + targetInSegmentMs);
+                return false;
+            }
+            byte[] prefix = entry.buildRangePrefix();
+            if (prefix == null || prefix.length == 0) {
+                HlsDiagnostics.log("CATCHUP_60S_KEYFRAME_RANGE_SKIPPED sequence="
+                        + requestedSegmentSequence + " reason=PAT_PMT_prefix_unavailable");
+                return false;
+            }
+
+            DataSpec rangeSpec = dataSpec.buildUpon()
+                    .setPosition(keyframe.offset)
+                    .setLength(C.LENGTH_UNSET)
+                    .build();
+            long rangeLength;
+            try {
+                rangeLength = openWithRecovery(rangeSpec);
+            } catch (IOException error) {
+                closeQuietly(upstream);
+                transientRetryIndex = 0;
+                HlsDiagnostics.log("CATCHUP_60S_KEYFRAME_RANGE_FALLBACK sequence="
+                        + requestedSegmentSequence + " reason=range_open_failed"
+                        + " error=" + error.getClass().getSimpleName());
+                return false;
+            }
+
+            Uri responseUri = upstream.getUri();
+            if (!controller.isVerifiedSixtySecondRangeResponse(
+                    responseUri, upstream.getResponseHeaders(), keyframe.offset)) {
+                closeQuietly(upstream);
+                transientRetryIndex = 0;
+                HlsDiagnostics.log("CATCHUP_60S_KEYFRAME_RANGE_FALLBACK sequence="
+                        + requestedSegmentSequence + " reason=HTTP_206_not_verified"
+                        + " responseUri=" + safeUri(responseUri));
+                return false;
+            }
+
+            servingKeyframeRange = true;
+            keyframeRangePrefix = prefix;
+            keyframeRangePrefixPosition = 0;
+            keyframeRangeStartOffset = keyframe.offset;
+            keyframeRangeRemoteBytesRead = 0L;
+            expectedLength = rangeLength == C.LENGTH_UNSET
+                    ? C.LENGTH_UNSET : prefix.length + rangeLength;
+            HlsDiagnostics.log("CATCHUP_60S_KEYFRAME_RANGE_OPENED sequence="
+                    + requestedSegmentSequence
+                    + " seekTargetMs=" + targetPositionMs
+                    + " segmentStartMs=" + segmentStartMs
+                    + " targetInSegmentMs=" + targetInSegmentMs
+                    + " keyframeTimeMs=" + keyframe.timeMs
+                    + " keyframeOffset=" + keyframe.offset
+                    + " prefixBytes=" + prefix.length
+                    + " rangeBytes=" + rangeLength
+                    + " verified206=true");
+            return true;
         }
 
         private long openWithRecovery(DataSpec firstSpec) throws IOException {
@@ -1890,6 +2055,26 @@ final class CatchupHlsRecovery {
             HlsDiagnostics.log("SEGMENT_READ_ERROR uri="
                     + safeUri(segmentBaseSpec == null ? null : segmentBaseSpec.uri)
                     + " bytesRead=" + bytesRead + " " + describeHttpFailure(error));
+            if (servingKeyframeRange) {
+                long[] rangeRetryDelays = retryDelaysForCurrentRequest();
+                if (!isTransient(error) || transientRetryIndex >= rangeRetryDelays.length) {
+                    controller.recordCatchupTransportFailure(error, "RANGE_READ");
+                    throw error;
+                }
+                long waitMs = rangeRetryDelays[transientRetryIndex++];
+                long resumeOffset = keyframeRangeStartOffset + keyframeRangeRemoteBytesRead;
+                DataSpec resumeSpec = segmentBaseSpec.buildUpon()
+                        .setPosition(resumeOffset)
+                        .setLength(C.LENGTH_UNSET)
+                        .build();
+                closeQuietly(upstream);
+                sleepForRetryIfCurrent(waitMs, "60-second keyframe HTTP Range read");
+                openWithRecovery(resumeSpec);
+                HlsDiagnostics.log("CATCHUP_60S_KEYFRAME_RANGE_RESUMED sequence="
+                        + requestedSegmentSequence + " resumeOffset=" + resumeOffset
+                        + " remoteBytesRead=" + keyframeRangeRemoteBytesRead);
+                return;
+            }
             long[] retryDelays = retryDelaysForCurrentRequest();
             if (!isTransient(error) || transientRetryIndex >= retryDelays.length) {
                 controller.recordCatchupTransportFailure(error, "READ");
@@ -1924,7 +2109,8 @@ final class CatchupHlsRecovery {
         }
 
         private boolean continueGrowingCatchupTail() throws IOException {
-            if (dataType != C.DATA_TYPE_MEDIA || segmentBaseSpec == null) return false;
+            if (servingKeyframeRange || dataType != C.DATA_TYPE_MEDIA
+                    || segmentBaseSpec == null) return false;
             Long sequence = requestedSegmentSequence != null
                     ? requestedSegmentSequence
                     : controller.findSequenceForSegment(segmentBaseSpec.uri);
@@ -1995,6 +2181,17 @@ final class CatchupHlsRecovery {
 
         @Override
         public int read(byte[] buffer, int offset, int length) throws IOException {
+            if (servingKeyframeRange && keyframeRangePrefix != null
+                    && keyframeRangePrefixPosition < keyframeRangePrefix.length) {
+                throwIfSuperseded();
+                int count = Math.min(length,
+                        keyframeRangePrefix.length - keyframeRangePrefixPosition);
+                System.arraycopy(keyframeRangePrefix, keyframeRangePrefixPosition,
+                        buffer, offset, count);
+                keyframeRangePrefixPosition += count;
+                bytesRead += count;
+                return count;
+            }
             if (servingSixtySecondDiskCache) {
                 throwIfSuperseded();
                 if (cachedSixtySecondRemaining <= 0L) {
@@ -2053,6 +2250,7 @@ final class CatchupHlsRecovery {
                             catchup60sDiskCapture = null;
                             catchup60sDiskCaptureSequence = null;
                         }
+                        if (servingKeyframeRange) keyframeRangeRemoteBytesRead += count;
                         bytesRead += count;
                     } else if (count == C.RESULT_END_OF_INPUT) {
                         if (expectedLength != C.LENGTH_UNSET && bytesRead < expectedLength) {
@@ -2102,6 +2300,13 @@ final class CatchupHlsRecovery {
 
         @Override
         public void close() throws IOException {
+            boolean probeRangeAfterClose = completionLogged
+                    && dataType == C.DATA_TYPE_MEDIA
+                    && !servingCachedSegment && !servingSixtySecondDiskCache
+                    && !servingKeyframeRange
+                    && requestedSegmentSequence != null && segmentBaseSpec != null;
+            Long completedSequence = requestedSegmentSequence;
+            Uri completedSegmentUri = segmentBaseSpec == null ? null : segmentBaseSpec.uri;
             if (!completionLogged && requestStartedAtRealtimeMs > 0L && segmentBaseSpec != null) {
                 long elapsedMs = Math.max(0L,
                         android.os.SystemClock.elapsedRealtime() - requestStartedAtRealtimeMs);
@@ -2125,6 +2330,11 @@ final class CatchupHlsRecovery {
             }
             cachedSixtySecondRemaining = 0L;
             servingSixtySecondDiskCache = false;
+            servingKeyframeRange = false;
+            keyframeRangePrefix = null;
+            keyframeRangePrefixPosition = 0;
+            keyframeRangeStartOffset = 0L;
+            keyframeRangeRemoteBytesRead = 0L;
             segmentBaseSpec = null;
             bytesRead = 0L;
             expectedLength = C.LENGTH_UNSET;
@@ -2139,18 +2349,16 @@ final class CatchupHlsRecovery {
             catchupSegmentCapture = null;
             catchupSegmentCaptureSequence = null;
             upstream.close();
-            // The one-time Range capability check runs only after a complete cached
-            // 60-second segment has finished and the playback request is closed.
-            if (completionLogged && dataType == C.DATA_TYPE_MEDIA
-                    && !servingCachedSegment && !servingSixtySecondDiskCache
-                    && requestedSegmentSequence != null && segmentBaseSpec != null) {
+            // Probe only after a full segment was downloaded and cached. Keep the
+            // sequence and URL captured above because the DataSource state is now reset.
+            if (probeRangeAfterClose) {
                 Catchup60sDiskCache.CacheEntry entry =
-                        controller.getCachedSixtySecondSegment(requestedSegmentSequence);
+                        controller.getCachedSixtySecondSegment(completedSequence);
                 if (entry != null) {
-                    Uri probeUri = controller.getCurrentSegmentUri(requestedSegmentSequence);
-                    if (probeUri == null) probeUri = segmentBaseSpec.uri;
+                    Uri probeUri = controller.getCurrentSegmentUri(completedSequence);
+                    if (probeUri == null) probeUri = completedSegmentUri;
                     controller.probeSixtySecondRangeSupport(
-                            probeUri, requestedSegmentSequence, entry);
+                            probeUri, completedSequence, entry);
                 }
             }
         }

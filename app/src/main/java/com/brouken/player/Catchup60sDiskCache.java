@@ -69,6 +69,73 @@ final class Catchup60sDiskCache {
             Keyframe keyframe = keyframes.get(keyframes.size() / 2);
             return keyframe.offset;
         }
+
+        Keyframe findPreviousKeyframe(long targetTimeMs) {
+            if (!hasKeyframeIndex() || targetTimeMs < 0L) return null;
+            Keyframe previous = null;
+            for (Keyframe keyframe : keyframes) {
+                if (keyframe.timeMs > targetTimeMs) break;
+                previous = keyframe;
+            }
+            if (previous == null || targetTimeMs - previous.timeMs > 15_000L
+                    || previous.offset < 2L * TS_PACKET_SIZE
+                    || previous.offset >= length - TS_PACKET_SIZE
+                    || previous.offset % TS_PACKET_SIZE != 0L) {
+                return null;
+            }
+            return previous;
+        }
+
+        /**
+         * Returns the PAT and PMT transport packets needed to initialize a TS
+         * extractor before it receives data beginning at an indexed video keyframe.
+         * If either table cannot be verified, the caller must use the full segment.
+         */
+        byte[] buildRangePrefix() {
+            byte[] patPacket = null;
+            byte[] pmtPacket = null;
+            int pmtPid = -1;
+            byte[] packet = new byte[TS_PACKET_SIZE];
+            try (DataInputStream input = new DataInputStream(new BufferedInputStream(
+                    new FileInputStream(file), 16 * 1024))) {
+                long offset = 0L;
+                while (offset + TS_PACKET_SIZE <= length
+                        && (patPacket == null || pmtPacket == null)) {
+                    input.readFully(packet);
+                    offset += TS_PACKET_SIZE;
+                    if ((packet[0] & 0xff) != 0x47) continue;
+                    int pid = ((packet[1] & 0x1f) << 8) | (packet[2] & 0xff);
+                    boolean payloadStart = (packet[1] & 0x40) != 0;
+                    int adaptationControl = (packet[3] >> 4) & 0x03;
+                    if (!payloadStart || adaptationControl == 0 || adaptationControl == 2) {
+                        continue;
+                    }
+                    int payloadOffset = 4;
+                    if (adaptationControl == 3) {
+                        int adaptationLength = packet[4] & 0xff;
+                        payloadOffset = 5 + adaptationLength;
+                    }
+                    if (payloadOffset >= TS_PACKET_SIZE) continue;
+                    if (pid == 0 && pmtPid < 0) {
+                        int parsedPmtPid = parsePatPmtPid(packet, payloadOffset);
+                        if (parsedPmtPid >= 0) {
+                            patPacket = packet.clone();
+                            pmtPid = parsedPmtPid;
+                        }
+                    } else if (pid == pmtPid && pmtPid >= 0) {
+                        int[] parsedVideo = parsePmtVideoStream(packet, payloadOffset);
+                        if (parsedVideo != null) pmtPacket = packet.clone();
+                    }
+                }
+            } catch (IOException ignored) {
+                return null;
+            }
+            if (patPacket == null || pmtPacket == null) return null;
+            byte[] prefix = new byte[TS_PACKET_SIZE * 2];
+            System.arraycopy(patPacket, 0, prefix, 0, TS_PACKET_SIZE);
+            System.arraycopy(pmtPacket, 0, prefix, TS_PACKET_SIZE, TS_PACKET_SIZE);
+            return prefix;
+        }
     }
 
     static final class Capture {
