@@ -21,8 +21,10 @@ import java.util.Map;
  * segments. The cache is deliberately isolated from live, VOD and 10-second HLS.
  */
 final class Catchup60sDiskCache {
-    static final long MAX_TOTAL_BYTES = 96L * 1024L * 1024L;
-    static final long MAX_SEGMENT_BYTES = 24L * 1024L * 1024L;
+    // 60-second TS segments on this portal are approximately 35-42 MB (decimal).
+    // 48 MiB accepts those files while the 144 MiB total cap retains roughly three segments.
+    static final long MAX_TOTAL_BYTES = 144L * 1024L * 1024L;
+    static final long MAX_SEGMENT_BYTES = 48L * 1024L * 1024L;
     static final int MAX_ENTRIES = 6;
     private static final int TS_PACKET_SIZE = 188;
     private static final int MAX_INDEX_ENTRIES = 256;
@@ -192,6 +194,11 @@ final class Catchup60sDiskCache {
     synchronized boolean write(Capture capture, byte[] bytes, int offset, int length) {
         if (capture == null || capture.closed || length <= 0) return capture != null;
         if (capture.bytes + length > MAX_SEGMENT_BYTES) {
+            HlsDiagnostics.log("CATCHUP_60S_DISK_CACHE_SEGMENT_TOO_LARGE"
+                    + " capturedBytes=" + capture.bytes
+                    + " incomingBytes=" + length
+                    + " attemptedBytes=" + (capture.bytes + length)
+                    + " maxSegmentBytes=" + MAX_SEGMENT_BYTES);
             abort(capture);
             return false;
         }
@@ -212,8 +219,15 @@ final class Catchup60sDiskCache {
         capture.closed = true;
         capture.output.flush();
         capture.output.close();
+        long fileBytes = capture.tempFile.isFile() ? capture.tempFile.length() : -1L;
         if (capture.bytes <= 0L || capture.bytes > MAX_SEGMENT_BYTES
-                || capture.tempFile.length() != capture.bytes) {
+                || fileBytes != capture.bytes) {
+            String reason = capture.bytes <= 0L ? "EMPTY_CAPTURE"
+                    : capture.bytes > MAX_SEGMENT_BYTES ? "SEGMENT_LIMIT_EXCEEDED"
+                    : "FILE_LENGTH_MISMATCH";
+            HlsDiagnostics.log("CATCHUP_60S_DISK_CACHE_FINISH_REJECTED reason=" + reason
+                    + " capturedBytes=" + capture.bytes + " fileBytes=" + fileBytes
+                    + " maxSegmentBytes=" + MAX_SEGMENT_BYTES);
             //noinspection ResultOfMethodCallIgnored
             capture.tempFile.delete();
             return null;

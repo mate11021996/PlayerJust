@@ -852,7 +852,17 @@ final class CatchupHlsRecovery {
             String key = getSixtySecondCacheKey(sequence);
             if (catchup60sDiskCache == null || key == null) return null;
             try {
-                return catchup60sDiskCache.beginCapture(key);
+                Catchup60sDiskCache.Capture capture = catchup60sDiskCache.beginCapture(key);
+                if (capture != null) {
+                    HlsDiagnostics.log("CATCHUP_60S_DISK_CACHE_CAPTURE_STARTED sequence=" + sequence
+                            + " maxSegmentBytes=" + Catchup60sDiskCache.MAX_SEGMENT_BYTES
+                            + " maxTotalBytes=" + Catchup60sDiskCache.MAX_TOTAL_BYTES
+                            + " maxEntries=" + Catchup60sDiskCache.MAX_ENTRIES);
+                } else {
+                    HlsDiagnostics.log("CATCHUP_60S_DISK_CACHE_CAPTURE_SKIPPED sequence=" + sequence
+                            + " reason=already_cached_or_unavailable");
+                }
+                return capture;
             } catch (IOException error) {
                 HlsDiagnostics.log("CATCHUP_60S_DISK_CACHE_CAPTURE_START_FAILED reason="
                         + error.getClass().getSimpleName());
@@ -871,7 +881,10 @@ final class CatchupHlsRecovery {
             if (catchup60sDiskCache == null || capture == null) return;
             try {
                 Catchup60sDiskCache.CacheEntry entry = catchup60sDiskCache.finish(capture);
-                if (entry == null) return;
+                if (entry == null) {
+                    HlsDiagnostics.log("CATCHUP_60S_DISK_CACHE_FINISH_NO_ENTRY sequence=" + sequence);
+                    return;
+                }
                 HlsDiagnostics.log("CATCHUP_60S_DISK_CACHE_STORED sequence=" + sequence
                         + " bytes=" + entry.length + " entriesLimit="
                         + Catchup60sDiskCache.MAX_ENTRIES + " totalLimitBytes="
