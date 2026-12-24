@@ -768,7 +768,7 @@ final class Catchup60sDiskCache {
             while (iterator.hasNext() && keyframes.size() < MAX_INDEX_ENTRIES) {
                 PendingKeyframe candidate = iterator.next();
                 if (candidate.hevc != selectedHevc) {
-                    if (candidate.hevc == selectedHevc) iterator.remove();
+                    iterator.remove();
                     continue;
                 }
                 long timeMs = relativePtsMillis(candidate.pts, firstPts);
