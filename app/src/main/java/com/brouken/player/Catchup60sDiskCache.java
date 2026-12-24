@@ -372,6 +372,19 @@ final class Catchup60sDiskCache {
                 new FileOutputStream(indexFile), StandardCharsets.UTF_8))) {
             writer.write("codec=" + index.codec);
             writer.newLine();
+            writer.write("pmtPid=" + index.pmtPid);
+            writer.newLine();
+            writer.write("videoPid=" + index.videoPid);
+            writer.newLine();
+            writer.write("streamType=" + index.streamType);
+            writer.newLine();
+            writer.write("syncOffset=" + index.syncOffset);
+            writer.newLine();
+            writer.write("indexReason=" + index.reason);
+            writer.newLine();
+            writer.write("rangePrefixBytes="
+                    + (index.rangePrefix == null ? 0 : index.rangePrefix.length));
+            writer.newLine();
             for (Keyframe keyframe : index.keyframes) {
                 writer.write(keyframe.offset + "," + keyframe.timeMs);
                 writer.newLine();
