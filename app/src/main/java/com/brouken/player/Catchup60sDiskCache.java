@@ -473,7 +473,8 @@ final class Catchup60sDiskCache {
                             if (patFound) {
                                 rangePrefix = concatenatePackets(patPackets, pmtPackets);
                             } else {
-                                byte[] syntheticPat = buildSyntheticPatPacket(pmtPid);
+                                byte[] syntheticPat = buildSyntheticPatPacket(pmtPid,
+                                        ((section[3] & 0xff) << 8) | (section[4] & 0xff));
                                 if (syntheticPat != null) {
                                     rangePrefix = concatenatePackets(
                                             java.util.Collections.singletonList(syntheticPat), pmtPackets);
@@ -605,8 +606,9 @@ final class Catchup60sDiskCache {
                 && (packet[sectionStart] & 0xff) == tableId;
     }
 
-    private static byte[] buildSyntheticPatPacket(int pmtPid) {
-        if (pmtPid <= 0 || pmtPid > 0x1fff) return null;
+    private static byte[] buildSyntheticPatPacket(int pmtPid, int programNumber) {
+        if (pmtPid <= 0 || pmtPid > 0x1fff
+                || programNumber <= 0 || programNumber > 0xffff) return null;
         byte[] packet = new byte[TS_PACKET_SIZE];
         java.util.Arrays.fill(packet, (byte) 0xff);
         packet[0] = 0x47;
@@ -623,8 +625,8 @@ final class Catchup60sDiskCache {
         section[5] = (byte) 0xc1; // current, version 0
         section[6] = 0x00;
         section[7] = 0x00;
-        section[8] = 0x00; // program_number 1
-        section[9] = 0x01;
+        section[8] = (byte) ((programNumber >> 8) & 0xff);
+        section[9] = (byte) (programNumber & 0xff);
         section[10] = (byte) (0xe0 | ((pmtPid >> 8) & 0x1f));
         section[11] = (byte) (pmtPid & 0xff);
         long crc = mpeg2Crc32(section, 0, 12);
