@@ -88,6 +88,7 @@ final class GrowingTsDataSource extends BaseDataSource {
     private long requestedLength;
     private long lastKnownLength = C.LENGTH_UNSET;
     private long lastGrowthRealtimeMs;
+    private boolean hasGrown;
     private volatile boolean closed;
     private boolean opened;
 
@@ -116,6 +117,7 @@ final class GrowingTsDataSource extends BaseDataSource {
 
         lastKnownLength = length;
         lastGrowthRealtimeMs = SystemClock.elapsedRealtime();
+        hasGrown = false;
         state.updateLength(length);
         openDescriptorAt(position);
         opened = true;
@@ -168,6 +170,7 @@ final class GrowingTsDataSource extends BaseDataSource {
                 if (currentLength > lastKnownLength) {
                     lastKnownLength = currentLength;
                     lastGrowthRealtimeMs = SystemClock.elapsedRealtime();
+                    hasGrown = true;
                 }
             }
 
@@ -178,7 +181,8 @@ final class GrowingTsDataSource extends BaseDataSource {
                 continue;
             }
 
-            if (SystemClock.elapsedRealtime() - lastGrowthRealtimeMs
+            if (!hasGrown
+                    || SystemClock.elapsedRealtime() - lastGrowthRealtimeMs
                     >= FINISHED_AFTER_NO_GROWTH_MS) {
                 return C.RESULT_END_OF_INPUT;
             }
