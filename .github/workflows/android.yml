@@ -30,7 +30,7 @@ jobs:
       - name: Upload Latest Universal Debug APK only
         uses: actions/upload-artifact@v4
         with:
-          name: Just-Player-0.189-Latest-Universal-Debug
+          name: Just-Player-Build-324-Latest-Universal-Debug
           path: app/build/outputs/apk/latestUniversal/debug/*.apk
           if-no-files-found: error
           retention-days: 14
