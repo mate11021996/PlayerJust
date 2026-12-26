@@ -1400,6 +1400,21 @@ public class PlayerActivity extends Activity {
                 playerBuilder.setMediaSourceFactory(new DefaultMediaSourceFactory(
                         growingDataSourceFactory, extractorsFactory));
             }
+        } else if (haveMedia && isGrowingLocalTsRecording()) {
+            GrowingTsDataSource.Factory growingTsDataSourceFactory =
+                    new GrowingTsDataSource.Factory(this);
+            GrowingTsExtractorsFactory growingTsExtractorsFactory =
+                    new GrowingTsExtractorsFactory(
+                            extractorsFactory,
+                            growingTsDataSourceFactory.getState(),
+                            DefaultTsPayloadReaderFactory.FLAG_ENABLE_HDMV_DTS_AUDIO_STREAMS,
+                            1500 * TsExtractor.TS_PACKET_SIZE);
+            playerBuilder.setMediaSourceFactory(new DefaultMediaSourceFactory(
+                    growingTsDataSourceFactory, growingTsExtractorsFactory));
+            HlsDiagnostics.log("LOCAL_GROWING_TS_ENABLED scheme="
+                    + mPrefs.mediaUri.getScheme()
+                    + " mime=" + mPrefs.mediaType
+                    + " mode=refresh-duration-and-pcr-seek-map");
         }
 
         player = playerBuilder.build();
@@ -1541,6 +1556,29 @@ public class PlayerActivity extends Activity {
             playerView.setControllerShowTimeoutMs(PlayerActivity.CONTROLLER_TIMEOUT);
             player.setPlayWhenReady(true);
         }
+    }
+
+    private boolean isGrowingLocalTsRecording() {
+        if (mPrefs == null || mPrefs.mediaUri == null) return false;
+        String scheme = mPrefs.mediaUri.getScheme();
+        if (scheme == null
+                || (!ContentResolver.SCHEME_CONTENT.equalsIgnoreCase(scheme)
+                    && !ContentResolver.SCHEME_FILE.equalsIgnoreCase(scheme))) {
+            return false;
+        }
+
+        String name = Utils.getFileName(this, mPrefs.mediaUri);
+        if (name == null || name.length() == 0) {
+            name = mPrefs.mediaUri.getLastPathSegment();
+        }
+        String lowerName = name == null ? "" : name.toLowerCase(Locale.ROOT);
+        String mimeType = mPrefs.mediaType == null
+                ? "" : mPrefs.mediaType.toLowerCase(Locale.ROOT);
+        return lowerName.endsWith(".ts")
+                || lowerName.endsWith(".m2ts")
+                || lowerName.endsWith(".mts")
+                || "video/mp2ts".equals(mimeType)
+                || "video/mp2t".equals(mimeType);
     }
 
     private void startLocalRecordingDiagnostics() {
