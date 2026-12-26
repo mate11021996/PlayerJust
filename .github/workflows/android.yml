@@ -27,6 +27,7 @@ jobs:
         run: ./gradlew testLatestUniversalDebugUnitTest assembleLatestUniversalDebug
       - name: Show generated Latest Universal Debug APK
         run: find app/build/outputs/apk/latestUniversal/debug -maxdepth 1 -type f -name '*.apk' -print
+      # Build 324: USB growing MPEG-TS recording validation APK
       - name: Upload Latest Universal Debug APK only
         uses: actions/upload-artifact@v4
         with:
