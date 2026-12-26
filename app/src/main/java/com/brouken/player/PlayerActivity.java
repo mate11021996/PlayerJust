@@ -130,6 +130,7 @@ public class PlayerActivity extends Activity {
     private SeekAwareLoadControl catchupSeekLoadControl;
     private SeekAwareLoadControl liveHlsSeekLoadControl;
     private boolean catchupHlsPlayback;
+    private LocalRecordingDiagnostics localRecordingDiagnostics;
 
     private SeekAwareLoadControl getActiveHlsSeekLoadControl() {
         return catchupSeekLoadControl != null
@@ -1279,6 +1280,7 @@ public class PlayerActivity extends Activity {
     }
 
     public void initializePlayer() {
+        stopLocalRecordingDiagnostics();
         stopCatchupStallWatchdog();
         catchupRecoveryGeneration++;
         catchupRecoveryPending = false;
@@ -1531,12 +1533,26 @@ public class PlayerActivity extends Activity {
 
         player.addListener(playerListener);
         player.prepare();
+        startLocalRecordingDiagnostics();
 
         if (restorePlayState) {
             restorePlayState = false;
             playerView.showController();
             playerView.setControllerShowTimeoutMs(PlayerActivity.CONTROLLER_TIMEOUT);
             player.setPlayWhenReady(true);
+        }
+    }
+
+    private void startLocalRecordingDiagnostics() {
+        if (mPrefs == null || mPrefs.mediaUri == null) return;
+        localRecordingDiagnostics = LocalRecordingDiagnostics.start(
+                getApplicationContext(), mPrefs.mediaUri, mPrefs.mediaType);
+    }
+
+    private void stopLocalRecordingDiagnostics() {
+        if (localRecordingDiagnostics != null) {
+            localRecordingDiagnostics.stop();
+            localRecordingDiagnostics = null;
         }
     }
 
@@ -1564,6 +1580,7 @@ public class PlayerActivity extends Activity {
     }
 
     public void releasePlayer(boolean save) {
+        stopLocalRecordingDiagnostics();
         stopCatchupStallWatchdog();
         catchupRecoveryGeneration++;
         catchupRecoveryPending = false;
