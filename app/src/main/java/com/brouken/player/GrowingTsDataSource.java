@@ -42,6 +42,7 @@ import java.nio.channels.FileChannel;
  */
 final class GrowingTsDataSource extends BaseDataSource {
     private static final long POLL_INTERVAL_MS = 400L;
+    private static final long SIZE_CHECK_INTERVAL_MS = 1500L;
     private static final long FINISHED_AFTER_NO_GROWTH_MS = 90_000L;
 
     static final class State implements androidx.media3.extractor.ts.GrowingTsExtractor.LengthProvider {
@@ -88,6 +89,7 @@ final class GrowingTsDataSource extends BaseDataSource {
     private long requestedLength;
     private long lastKnownLength = C.LENGTH_UNSET;
     private long lastGrowthRealtimeMs;
+    private long lastSizeCheckRealtimeMs;
     private boolean hasGrown;
     private volatile boolean closed;
     private boolean opened;
@@ -117,6 +119,7 @@ final class GrowingTsDataSource extends BaseDataSource {
 
         lastKnownLength = length;
         lastGrowthRealtimeMs = SystemClock.elapsedRealtime();
+        lastSizeCheckRealtimeMs = lastGrowthRealtimeMs;
         hasGrown = false;
         state.updateLength(length);
         openDescriptorAt(position);
@@ -156,6 +159,7 @@ final class GrowingTsDataSource extends BaseDataSource {
                 position += bytesRead;
                 bytesReadThisOpen += bytesRead;
                 bytesTransferred(bytesRead);
+                refreshLengthIfDue();
                 return bytesRead;
             }
 
@@ -298,6 +302,24 @@ final class GrowingTsDataSource extends BaseDataSource {
             stream.close();
         }
         assetFileDescriptor = null;
+    }
+
+    private void refreshLengthIfDue() {
+        long now = SystemClock.elapsedRealtime();
+        if (now - lastSizeCheckRealtimeMs < SIZE_CHECK_INTERVAL_MS) {
+            return;
+        }
+        lastSizeCheckRealtimeMs = now;
+        long currentLength = readCurrentLength();
+        if (currentLength < 0L) {
+            return;
+        }
+        state.updateLength(currentLength);
+        if (currentLength > lastKnownLength) {
+            lastKnownLength = currentLength;
+            lastGrowthRealtimeMs = now;
+            hasGrown = true;
+        }
     }
 
     private long readCurrentLength() {
