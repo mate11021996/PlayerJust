@@ -43,7 +43,7 @@ import java.nio.channels.FileChannel;
 final class GrowingTsDataSource extends BaseDataSource {
     private static final long POLL_INTERVAL_MS = 400L;
     private static final long SIZE_CHECK_INTERVAL_MS = 1500L;
-    private static final long FINISHED_AFTER_NO_GROWTH_MS = 90_000L;
+    private static final long FINISHED_AFTER_NO_GROWTH_MS = 20_000L;
 
     static final class State implements androidx.media3.extractor.ts.GrowingTsExtractor.LengthProvider {
         private volatile long length = C.LENGTH_UNSET;
