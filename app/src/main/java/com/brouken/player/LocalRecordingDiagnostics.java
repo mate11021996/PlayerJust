@@ -148,8 +148,9 @@ final class LocalRecordingDiagnostics {
             if (file == null || !file.exists()) {
                 return new Snapshot(-1L, -1L, extension(path), suppliedMimeType);
             }
-            return new Snapshot(file.length(), file.lastModified(),
-                    extension(file.getName()), suppliedMimeType);
+            String fileExtension = extension(file.getName());
+            return new Snapshot(file.length(), file.lastModified(), fileExtension,
+                    suppliedMimeType, isTransportStream(fileExtension, suppliedMimeType));
         }
 
         String displayName = null;
@@ -236,12 +237,14 @@ final class LocalRecordingDiagnostics {
         }
 
         String extension = extension(displayName);
-        boolean transportStream = "ts".equals(extension)
-                || "m2ts".equals(extension)
-                || "mts".equals(extension)
-                || (mimeType != null && mimeType.toLowerCase(Locale.ROOT).contains("mp2t"));
+        return new Snapshot(sizeBytes, modifiedMs, extension, mimeType,
+                isTransportStream(extension, mimeType));
+    }
 
-        return new Snapshot(sizeBytes, modifiedMs, extension, mimeType, transportStream);
+    private static boolean isTransportStream(String extension, String mimeType) {
+        return "ts".equals(extension) || "m2ts".equals(extension) || "mts".equals(extension)
+                || (mimeType != null
+                    && mimeType.toLowerCase(Locale.ROOT).contains("mp2t"));
     }
 
     private static String extension(String name) {
