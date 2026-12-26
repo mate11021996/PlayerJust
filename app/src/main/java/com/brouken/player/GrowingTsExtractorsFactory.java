@@ -19,10 +19,12 @@ import androidx.media3.common.util.TimestampAdjuster;
 import androidx.media3.extractor.DefaultExtractorsFactory;
 import androidx.media3.extractor.Extractor;
 import androidx.media3.extractor.ExtractorsFactory;
-import androidx.media3.extractor.text.SubtitleParser;
+import androidx.media3.extractor.text.DefaultSubtitleParserFactory;
 import androidx.media3.extractor.ts.DefaultTsPayloadReaderFactory;
 import androidx.media3.extractor.ts.GrowingTsExtractor;
 import androidx.media3.extractor.ts.TsExtractor;
+
+import java.util.Collections;
 
 /**
  * Keeps all normal extractors unchanged, replacing only the MPEG-TS extractor for a growing
@@ -31,17 +33,17 @@ import androidx.media3.extractor.ts.TsExtractor;
 final class GrowingTsExtractorsFactory implements ExtractorsFactory {
     private final DefaultExtractorsFactory delegate;
     private final GrowingTsDataSource.State lengthState;
-    private final int tsExtractorFlags;
+    private final int tsPayloadReaderFlags;
     private final int timestampSearchBytes;
 
     GrowingTsExtractorsFactory(
             DefaultExtractorsFactory delegate,
             GrowingTsDataSource.State lengthState,
-            int tsExtractorFlags,
+            int tsPayloadReaderFlags,
             int timestampSearchBytes) {
         this.delegate = delegate;
         this.lengthState = lengthState;
-        this.tsExtractorFlags = tsExtractorFlags;
+        this.tsPayloadReaderFlags = tsPayloadReaderFlags;
         this.timestampSearchBytes = timestampSearchBytes;
     }
 
@@ -52,10 +54,11 @@ final class GrowingTsExtractorsFactory implements ExtractorsFactory {
             if (extractors[i] instanceof TsExtractor) {
                 extractors[i] = new GrowingTsExtractor(
                         TsExtractor.MODE_SINGLE_PMT,
-                        tsExtractorFlags,
-                        SubtitleParser.Factory.UNSUPPORTED,
+                        /* extractorFlags= */ 0,
+                        new DefaultSubtitleParserFactory(),
                         new TimestampAdjuster(0),
-                        new DefaultTsPayloadReaderFactory(0),
+                        new DefaultTsPayloadReaderFactory(
+                                tsPayloadReaderFlags, Collections.emptyList()),
                         timestampSearchBytes,
                         lengthState);
                 break;
