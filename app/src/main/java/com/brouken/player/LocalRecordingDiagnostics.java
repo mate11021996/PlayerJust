@@ -146,7 +146,9 @@ final class LocalRecordingDiagnostics {
             }
             File file = path == null ? null : new File(path);
             if (file == null || !file.exists()) {
-                return new Snapshot(-1L, -1L, extension(path), suppliedMimeType);
+                String fileExtension = extension(path);
+                return new Snapshot(-1L, -1L, fileExtension, suppliedMimeType,
+                        isTransportStream(fileExtension, suppliedMimeType));
             }
             String fileExtension = extension(file.getName());
             return new Snapshot(file.length(), file.lastModified(), fileExtension,
