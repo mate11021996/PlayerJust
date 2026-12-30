@@ -48,6 +48,8 @@ import java.lang.reflect.Proxy;
  */
 final class CatchupHlsRecovery {
     private static final String TAG = "CatchupHlsRecovery";
+    // IPTV catch-up playlists can contain many hours of segments; keep a generous but finite bound.
+    private static final int MAX_HLS_PLAYLIST_BYTES = 16 * 1024 * 1024;
     // Keep the retry window shorter than the old 4.2-second sequence.
     // The live playlist is refreshed independently by Media3's tracker.
     private static final long[] RETRY_DELAYS_MS = {150, 300, 600, 1000};
@@ -1080,8 +1082,10 @@ final class CatchupHlsRecovery {
                 while ((count = source.read(buffer, 0, buffer.length)) != C.RESULT_END_OF_INPUT) {
                     if (count > 0) {
                         output.write(buffer, 0, count);
-                        if (output.size() > 2 * 1024 * 1024) {
-                            Log.w(TAG, "Direct playlist refresh exceeded size limit");
+                        if (output.size() > MAX_HLS_PLAYLIST_BYTES) {
+                            Log.w(TAG, "Direct playlist refresh exceeded "
+                                    + (MAX_HLS_PLAYLIST_BYTES / (1024 * 1024))
+                                    + " MiB safety limit: bytesAtLeast=" + output.size());
                             return;
                         }
                     }
@@ -1274,7 +1278,7 @@ final class CatchupHlsRecovery {
      */
     private static final class PlaylistTrackingDataSource implements DataSource {
         private static final long[] RETRY_DELAYS_MS = {250, 600, 1200};
-        private static final int MAX_PLAYLIST_BYTES = 2 * 1024 * 1024;
+        private static final int MAX_PLAYLIST_BYTES = MAX_HLS_PLAYLIST_BYTES;
 
         private final DataSource upstream;
         private final RecoveryController controller;
@@ -1325,7 +1329,8 @@ final class CatchupHlsRecovery {
                             output.write(buffer, 0, count);
                             if (output.size() > MAX_PLAYLIST_BYTES) {
                                 throw new InvalidHlsPlaylistException(
-                                        "HLS manifest exceeded the 2 MiB safety limit");
+                                        "HLS manifest exceeded the 16 MiB safety limit (at least "
+                                                + output.size() + " bytes)");
                             }
                         }
                     }
