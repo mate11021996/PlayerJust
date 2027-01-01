@@ -1725,6 +1725,28 @@ public class PlayerActivity extends Activity {
 
 
 
+    /**
+     * A short buffer is only an intentional catch-up edge wait when playback is
+     * actually at the end of the currently published HLS timeline. A transport
+     * failure in the middle of a long catch-up recording must remain visible to
+     * the stall watchdog so it can reconnect instead of waiting indefinitely.
+     */
+    private boolean isAtCatchupGrowingTimelineEdge(ExoPlayer current,
+                                                    long positionMs,
+                                                    long bufferedPositionMs) {
+        if (current == null || positionMs == C.TIME_UNSET
+                || bufferedPositionMs == C.TIME_UNSET) {
+            return false;
+        }
+        long durationMs = current.getDuration();
+        if (durationMs == C.TIME_UNSET || durationMs <= 0L
+                || positionMs > durationMs) {
+            return false;
+        }
+        long remainingMs = durationMs - positionMs;
+        return remainingMs >= 0L && remainingMs <= CATCHUP_EDGE_BUFFER_AHEAD_MS;
+    }
+
     private void resetCatchupStallBaseline(long positionMs) {
         catchupLastProgressPositionMs = positionMs;
         catchupLastProgressRealtimeMs = android.os.SystemClock.elapsedRealtime();
@@ -1780,7 +1802,9 @@ public class PlayerActivity extends Activity {
                     boolean waitingAtGrowingEdge = catchupEdgeFrameHeld
                             || (state == Player.STATE_BUFFERING
                                 && bufferAheadMs != C.TIME_UNSET
-                                && bufferAheadMs <= CATCHUP_EDGE_BUFFER_AHEAD_MS);
+                                && bufferAheadMs <= CATCHUP_EDGE_BUFFER_AHEAD_MS
+                                && isAtCatchupGrowingTimelineEdge(
+                                        current, positionMs, bufferedPositionMs));
                     if (waitingAtGrowingEdge) {
                         // This is the intentional Catch-up edge hold, not a transport stall.
                         resetCatchupStallBaseline(positionMs);
@@ -1903,7 +1927,9 @@ public class PlayerActivity extends Activity {
                 long bufferAheadMs = bufferedPositionMs == C.TIME_UNSET
                         ? C.TIME_UNSET : Math.max(0L, bufferedPositionMs - currentPositionMs);
                 if (bufferAheadMs != C.TIME_UNSET
-                        && bufferAheadMs <= CATCHUP_EDGE_BUFFER_AHEAD_MS) {
+                        && bufferAheadMs <= CATCHUP_EDGE_BUFFER_AHEAD_MS
+                        && isAtCatchupGrowingTimelineEdge(
+                                player, currentPositionMs, bufferedPositionMs)) {
                     catchupEdgeFrameHeld = true;
                     // Keep the last decoded picture visible while Media3 waits for the
                     // next appended HLS segment. Do not pause or seek: playWhenReady stays
@@ -1912,6 +1938,8 @@ public class PlayerActivity extends Activity {
                     HlsDiagnostics.log("CATCHUP_EDGE_FRAME_HOLD_START positionMs="
                             + currentPositionMs + " bufferedPositionMs=" + bufferedPositionMs
                             + " bufferAheadMs=" + bufferAheadMs
+                            + " durationMs=" + player.getDuration()
+                            + " remainingToEdgeMs=" + Math.max(0L, player.getDuration() - currentPositionMs)
                             + " previousState=" + previousState
                             + " seekOverrideActive=" + (catchupSeekLoadControl != null
                                 && catchupSeekLoadControl.isSeekOverrideActive())
