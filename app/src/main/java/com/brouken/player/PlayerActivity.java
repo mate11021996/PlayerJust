@@ -130,7 +130,6 @@ public class PlayerActivity extends Activity {
     private SeekAwareLoadControl catchupSeekLoadControl;
     private SeekAwareLoadControl liveHlsSeekLoadControl;
     private boolean catchupHlsPlayback;
-    private LocalRecordingDiagnostics localRecordingDiagnostics;
 
     private SeekAwareLoadControl getActiveHlsSeekLoadControl() {
         return catchupSeekLoadControl != null
@@ -1280,7 +1279,6 @@ public class PlayerActivity extends Activity {
     }
 
     public void initializePlayer() {
-        stopLocalRecordingDiagnostics();
         stopCatchupStallWatchdog();
         catchupRecoveryGeneration++;
         catchupRecoveryPending = false;
@@ -1395,26 +1393,11 @@ public class PlayerActivity extends Activity {
                 playerBuilder.setMediaSourceFactory(
                         CatchupHlsRecovery.createFactory(
                                 growingDataSourceFactory, true, catchupHlsSource,
-                                false, getActiveHlsSeekLoadControl(), getCacheDir()));
+                                false, getActiveHlsSeekLoadControl()));
             } else {
                 playerBuilder.setMediaSourceFactory(new DefaultMediaSourceFactory(
                         growingDataSourceFactory, extractorsFactory));
             }
-        } else if (haveMedia && isGrowingLocalTsRecording()) {
-            GrowingTsDataSource.Factory growingTsDataSourceFactory =
-                    new GrowingTsDataSource.Factory(this);
-            GrowingTsExtractorsFactory growingTsExtractorsFactory =
-                    new GrowingTsExtractorsFactory(
-                            extractorsFactory,
-                            growingTsDataSourceFactory.getState(),
-                            DefaultTsPayloadReaderFactory.FLAG_ENABLE_HDMV_DTS_AUDIO_STREAMS,
-                            1500 * TsExtractor.TS_PACKET_SIZE);
-            playerBuilder.setMediaSourceFactory(new DefaultMediaSourceFactory(
-                    growingTsDataSourceFactory, growingTsExtractorsFactory));
-            HlsDiagnostics.log("LOCAL_GROWING_TS_ENABLED scheme="
-                    + mPrefs.mediaUri.getScheme()
-                    + " mime=" + mPrefs.mediaType
-                    + " mode=refresh-duration-and-pcr-seek-map");
         }
 
         player = playerBuilder.build();
@@ -1548,49 +1531,12 @@ public class PlayerActivity extends Activity {
 
         player.addListener(playerListener);
         player.prepare();
-        startLocalRecordingDiagnostics();
 
         if (restorePlayState) {
             restorePlayState = false;
             playerView.showController();
             playerView.setControllerShowTimeoutMs(PlayerActivity.CONTROLLER_TIMEOUT);
             player.setPlayWhenReady(true);
-        }
-    }
-
-    private boolean isGrowingLocalTsRecording() {
-        if (mPrefs == null || mPrefs.mediaUri == null) return false;
-        String scheme = mPrefs.mediaUri.getScheme();
-        if (scheme == null
-                || (!ContentResolver.SCHEME_CONTENT.equalsIgnoreCase(scheme)
-                    && !ContentResolver.SCHEME_FILE.equalsIgnoreCase(scheme))) {
-            return false;
-        }
-
-        String name = Utils.getFileName(this, mPrefs.mediaUri);
-        if (name == null || name.length() == 0) {
-            name = mPrefs.mediaUri.getLastPathSegment();
-        }
-        String lowerName = name == null ? "" : name.toLowerCase(Locale.ROOT);
-        String mimeType = mPrefs.mediaType == null
-                ? "" : mPrefs.mediaType.toLowerCase(Locale.ROOT);
-        return lowerName.endsWith(".ts")
-                || lowerName.endsWith(".m2ts")
-                || lowerName.endsWith(".mts")
-                || "video/mp2ts".equals(mimeType)
-                || "video/mp2t".equals(mimeType);
-    }
-
-    private void startLocalRecordingDiagnostics() {
-        if (mPrefs == null || mPrefs.mediaUri == null) return;
-        localRecordingDiagnostics = LocalRecordingDiagnostics.start(
-                getApplicationContext(), mPrefs.mediaUri, mPrefs.mediaType);
-    }
-
-    private void stopLocalRecordingDiagnostics() {
-        if (localRecordingDiagnostics != null) {
-            localRecordingDiagnostics.stop();
-            localRecordingDiagnostics = null;
         }
     }
 
@@ -1618,7 +1564,6 @@ public class PlayerActivity extends Activity {
     }
 
     public void releasePlayer(boolean save) {
-        stopLocalRecordingDiagnostics();
         stopCatchupStallWatchdog();
         catchupRecoveryGeneration++;
         catchupRecoveryPending = false;
@@ -1780,6 +1725,28 @@ public class PlayerActivity extends Activity {
 
 
 
+    /**
+     * A short buffer is only an intentional catch-up edge wait when playback is
+     * actually at the end of the currently published HLS timeline. A transport
+     * failure in the middle of a long catch-up recording must remain visible to
+     * the stall watchdog so it can reconnect instead of waiting indefinitely.
+     */
+    private boolean isAtCatchupGrowingTimelineEdge(ExoPlayer current,
+                                                    long positionMs,
+                                                    long bufferedPositionMs) {
+        if (current == null || positionMs == C.TIME_UNSET
+                || bufferedPositionMs == C.TIME_UNSET) {
+            return false;
+        }
+        long durationMs = current.getDuration();
+        if (durationMs == C.TIME_UNSET || durationMs <= 0L
+                || positionMs > durationMs) {
+            return false;
+        }
+        long remainingMs = durationMs - positionMs;
+        return remainingMs >= 0L && remainingMs <= CATCHUP_EDGE_BUFFER_AHEAD_MS;
+    }
+
     private void resetCatchupStallBaseline(long positionMs) {
         catchupLastProgressPositionMs = positionMs;
         catchupLastProgressRealtimeMs = android.os.SystemClock.elapsedRealtime();
@@ -1835,7 +1802,9 @@ public class PlayerActivity extends Activity {
                     boolean waitingAtGrowingEdge = catchupEdgeFrameHeld
                             || (state == Player.STATE_BUFFERING
                                 && bufferAheadMs != C.TIME_UNSET
-                                && bufferAheadMs <= CATCHUP_EDGE_BUFFER_AHEAD_MS);
+                                && bufferAheadMs <= CATCHUP_EDGE_BUFFER_AHEAD_MS
+                                && isAtCatchupGrowingTimelineEdge(
+                                        current, positionMs, bufferedPositionMs));
                     if (waitingAtGrowingEdge) {
                         // This is the intentional Catch-up edge hold, not a transport stall.
                         resetCatchupStallBaseline(positionMs);
@@ -1958,7 +1927,9 @@ public class PlayerActivity extends Activity {
                 long bufferAheadMs = bufferedPositionMs == C.TIME_UNSET
                         ? C.TIME_UNSET : Math.max(0L, bufferedPositionMs - currentPositionMs);
                 if (bufferAheadMs != C.TIME_UNSET
-                        && bufferAheadMs <= CATCHUP_EDGE_BUFFER_AHEAD_MS) {
+                        && bufferAheadMs <= CATCHUP_EDGE_BUFFER_AHEAD_MS
+                        && isAtCatchupGrowingTimelineEdge(
+                                player, currentPositionMs, bufferedPositionMs)) {
                     catchupEdgeFrameHeld = true;
                     // Keep the last decoded picture visible while Media3 waits for the
                     // next appended HLS segment. Do not pause or seek: playWhenReady stays
@@ -1967,6 +1938,8 @@ public class PlayerActivity extends Activity {
                     HlsDiagnostics.log("CATCHUP_EDGE_FRAME_HOLD_START positionMs="
                             + currentPositionMs + " bufferedPositionMs=" + bufferedPositionMs
                             + " bufferAheadMs=" + bufferAheadMs
+                            + " durationMs=" + player.getDuration()
+                            + " remainingToEdgeMs=" + Math.max(0L, player.getDuration() - currentPositionMs)
                             + " previousState=" + previousState
                             + " seekOverrideActive=" + (catchupSeekLoadControl != null
                                 && catchupSeekLoadControl.isSeekOverrideActive())
