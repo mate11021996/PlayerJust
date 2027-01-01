@@ -2,7 +2,7 @@ name: Android CI
 
 on:
   push:
-    branches: [master]
+    branches: [master, test/build-327-catchup-buffer-edge-only]
   pull_request:
     branches: [master]
   workflow_dispatch:
