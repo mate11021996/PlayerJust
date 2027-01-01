@@ -29,17 +29,17 @@ final class SeekAwareLoadControl extends DefaultLoadControl {
     private volatile long latestSeekStartedAtRealtimeMs = C.TIME_UNSET;
     private volatile long readyLoggedGeneration = -1L;
 
-    // Give catch-up HLS a larger forward-buffer target while keeping the
-    // startup/rebuffer thresholds and allocator's automatic byte limit intact.
-    private static final int CATCHUP_MIN_BUFFER_MS = 90_000;
-    private static final int CATCHUP_MAX_BUFFER_MS = 180_000;
+    // Keep at least two minutes of catch-up media queued ahead of the playhead.
+    // Time thresholds take priority over the default allocator byte target.
+    private static final int CATCHUP_MIN_BUFFER_MS = 120_000;
+    private static final int CATCHUP_MAX_BUFFER_MS = 240_000;
 
     SeekAwareLoadControl() {
         this(CATCHUP_MIN_BUFFER_MS, CATCHUP_MAX_BUFFER_MS, SEEK_BUFFER_MS);
         HlsDiagnostics.log("HLS_AHEAD_BUFFER_CONFIG minBufferMs=" + CATCHUP_MIN_BUFFER_MS
                 + " maxBufferMs=" + CATCHUP_MAX_BUFFER_MS
                 + " startupBufferMs=4000 rebufferBufferMs=8000"
-                + " prioritizeTimeOverSize=false");
+                + " prioritizeTimeOverSize=true");
     }
 
     // Live HLS uses a separate, smaller buffer reserve from catch-up.
@@ -51,7 +51,7 @@ final class SeekAwareLoadControl extends DefaultLoadControl {
                 4_000,
                 8_000,
                 C.LENGTH_UNSET,
-                false,
+                true,
                 0,
                 false);
         this.seekBufferMs = Math.max(1_000L, seekBufferMs);
