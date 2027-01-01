@@ -183,6 +183,18 @@ final class CatchupHlsRecovery {
         return false;
     }
 
+    private static boolean isAuthorizationFailure(IOException error) {
+        Throwable current = error;
+        while (current != null) {
+            if (current instanceof HttpDataSource.InvalidResponseCodeException) {
+                int code = ((HttpDataSource.InvalidResponseCodeException) current).responseCode;
+                return code == 401 || code == 403;
+            }
+            current = current.getCause();
+        }
+        return false;
+    }
+
     /** Records actionable transport details without writing URL query values or credentials. */
     static String describeHttpFailure(Throwable error) {
         StringBuilder details = new StringBuilder();
@@ -1448,11 +1460,21 @@ final class CatchupHlsRecovery {
                     HlsDiagnostics.log("SEGMENT_OPEN_ERROR uri=" + safeUri(currentSpec.uri)
                             + " sequence=" + segmentSequence + " " + describeHttpFailure(error));
                     if (isExpiredSegment(error) && expiredRetryIndex < RETRY_DELAYS_MS.length) {
-                        // Replacing a segment after bytes have already been passed to the
-                        // extractor would splice two different segments together.
+                        boolean authorizationFailure = isAuthorizationFailure(error);
+                        // Start refreshing the original portal on the first 401/403.
+                        // Previously this only started after several same-URL retries,
+                        // allowing an expired token to stall playback for too long.
+                        if (authorizationFailure) {
+                            controller.recordCatchupTransportFailure(error, "OPEN_AUTH");
+                        }
+
                         if (bytesRead > 0L) {
-                            // Catch-up growing-tail recovery remains isolated from Live TV.
-                            if (dataType == C.DATA_TYPE_MEDIA && catchupGrowingTailActive
+                            // A refreshed URL for the exact same media sequence is safe to
+                            // resume at the byte offset already delivered to the extractor.
+                            // Never splice a different sequence into a partially read segment.
+                            if (dataType == C.DATA_TYPE_MEDIA
+                                    && (catchupGrowingTailActive || authorizationFailure)
+                                    && controller.isCatchupHlsPlayback()
                                     && segmentSequence != null && playlistUri != null) {
                                 Uri failedUri = currentSpec.uri;
                                 long previousVersion = controller.getPlaylistVersion(playlistUri);
@@ -1466,7 +1488,10 @@ final class CatchupHlsRecovery {
                                     currentSpec = currentSpec.buildUpon().setUri(replacement.uri).build();
                                     segmentBaseSpec = segmentBaseSpec.buildUpon()
                                             .setUri(replacement.uri).build();
-                                    HlsDiagnostics.log("CATCHUP_GROWING_SEGMENT_404_RETRY sequence="
+                                    HlsDiagnostics.log(authorizationFailure
+                                            ? "CATCHUP_SEGMENT_AUTH_URL_RESUME"
+                                            : "CATCHUP_GROWING_SEGMENT_404_RETRY");
+                                    HlsDiagnostics.log("CATCHUP_SEGMENT_REFRESHED_RESUME sequence="
                                             + segmentSequence + " bytesRead=" + bytesRead
                                             + " refreshedUri=" + safeUri(replacement.uri));
                                     continue;
@@ -1485,15 +1510,24 @@ final class CatchupHlsRecovery {
 
                         closeQuietly(upstream);
                         if (segmentSequence != null && playlistUri != null) {
+                            // Authorization failures must retry the same sequence after
+                            // token rotation. Skipping ahead here would silently drop content.
+                            boolean allowNextSequence = !authorizationFailure;
                             RecoveryController.SegmentReplacement replacement = controller.awaitUpdatedSegment(
                                     playlistUri, segmentSequence, failedUri, previousVersion,
-                                    Math.max(2500L, waitMs), seekState, requestSeekGeneration, true);
-                            if (replacement != null) {                                currentSpec = currentSpec.buildUpon().setUri(replacement.uri).build();
+                                    Math.max(2500L, waitMs), seekState, requestSeekGeneration,
+                                    allowNextSequence);
+                            if (replacement != null) {
+                                currentSpec = currentSpec.buildUpon().setUri(replacement.uri).build();
                                 segmentBaseSpec = segmentBaseSpec.buildUpon()
                                         .setUri(replacement.uri)
                                         .build();
                                 segmentSequence = replacement.sequence;
                                 requestedSegmentSequence = segmentSequence;
+                                if (authorizationFailure) {
+                                    HlsDiagnostics.log("CATCHUP_AUTH_SEGMENT_URL_REFRESHED sequence="
+                                            + segmentSequence + " retry=" + expiredRetryIndex);
+                                }
                                 Log.d(TAG, "Retrying refreshed HLS segment sequence " + segmentSequence
                                         + ": " + safeUri(replacement.uri));
                             } else {
@@ -1589,6 +1623,41 @@ final class CatchupHlsRecovery {
             HlsDiagnostics.log("SEGMENT_READ_ERROR uri="
                     + safeUri(segmentBaseSpec == null ? null : segmentBaseSpec.uri)
                     + " bytesRead=" + bytesRead + " " + describeHttpFailure(error));
+
+            if (isExpiredSegment(error)) {
+                // A 401/403 can also arrive after a segment has started streaming.
+                // Renew the portal-issued URL and resume this same sequence at the
+                // exact byte offset already consumed by Media3.
+                controller.recordCatchupTransportFailure(error,
+                        isAuthorizationFailure(error) ? "READ_AUTH" : "READ_EXPIRED");
+                if (dataType == C.DATA_TYPE_MEDIA && controller.isCatchupHlsPlayback()
+                        && requestedSegmentSequence != null && segmentBaseSpec != null
+                        && controller.activePlaylistUri != null) {
+                    long previousVersion = controller.getPlaylistVersion(controller.activePlaylistUri);
+                    Uri failedUri = segmentBaseSpec.uri;
+                    closeQuietly(upstream);
+                    RecoveryController.SegmentReplacement replacement =
+                            controller.awaitUpdatedSegment(controller.activePlaylistUri,
+                                    requestedSegmentSequence, failedUri, previousVersion,
+                                    5_000L, seekState, requestSeekGeneration, false);
+                    if (replacement != null
+                            && replacement.sequence == requestedSegmentSequence) {
+                        segmentBaseSpec = segmentBaseSpec.buildUpon()
+                                .setUri(replacement.uri).build();
+                        DataSpec resumeSpec = resumeAt(segmentBaseSpec, bytesRead);
+                        transientRetryIndex = 0;
+                        HlsDiagnostics.log("CATCHUP_SEGMENT_READ_REFRESH_RESUME sequence="
+                                + requestedSegmentSequence + " bytesRead=" + bytesRead
+                                + " refreshedUri=" + safeUri(replacement.uri));
+                        openWithRecovery(resumeSpec);
+                        return;
+                    }
+                    HlsDiagnostics.log("CATCHUP_SEGMENT_READ_REFRESH_NO_REPLACEMENT sequence="
+                            + requestedSegmentSequence + " bytesRead=" + bytesRead);
+                }
+                throw error;
+            }
+
             long[] retryDelays = retryDelaysForCurrentRequest();
             if (!isTransient(error) || transientRetryIndex >= retryDelays.length) {
                 controller.recordCatchupTransportFailure(error, "READ");
