@@ -27,13 +27,20 @@ final class GrowingHlsDataSource implements DataSource {
     private final DataSource upstream;
     private final boolean rewritePlaylists;
     private final boolean detectStalkerCatchupPlaylist;
+    private final boolean bufferPlaylists;
     private byte[] playlist;
     private int playlistPosition;
 
     GrowingHlsDataSource(DataSource upstream, boolean rewritePlaylists, boolean detectStalkerCatchupPlaylist) {
+        this(upstream, rewritePlaylists, detectStalkerCatchupPlaylist, true);
+    }
+
+    private GrowingHlsDataSource(DataSource upstream, boolean rewritePlaylists,
+                                 boolean detectStalkerCatchupPlaylist, boolean bufferPlaylists) {
         this.upstream = upstream;
         this.rewritePlaylists = rewritePlaylists;
         this.detectStalkerCatchupPlaylist = detectStalkerCatchupPlaylist;
+        this.bufferPlaylists = bufferPlaylists;
     }
 
     static final class Factory implements DataSource.Factory {
@@ -50,7 +57,28 @@ final class GrowingHlsDataSource implements DataSource {
 
         @Override
         public DataSource createDataSource() {
-            return new GrowingHlsDataSource(upstreamFactory.createDataSource(), rewritePlaylists, detectStalkerCatchupPlaylist);
+            return new GrowingHlsDataSource(
+                    upstreamFactory.createDataSource(), rewritePlaylists,
+                    detectStalkerCatchupPlaylist, true);
+        }
+
+        /**
+         * Creates the HTTP source used inside PlaylistTrackingDataSource.
+         * That outer source already buffers, validates and transforms the full manifest,
+         * so buffering it here as well would create a needless second in-memory copy.
+         */
+        DataSource createDataSourceForPlaylistTracking() {
+            return new GrowingHlsDataSource(
+                    upstreamFactory.createDataSource(), rewritePlaylists,
+                    detectStalkerCatchupPlaylist, false);
+        }
+
+        boolean shouldRewritePlaylists() {
+            return rewritePlaylists;
+        }
+
+        boolean shouldDetectStalkerCatchupPlaylist() {
+            return detectStalkerCatchupPlaylist;
         }
     }
 
@@ -92,7 +120,8 @@ final class GrowingHlsDataSource implements DataSource {
         // The MIME check also covers PHP endpoints and unusual HLS URL shapes.
         // MPEG-TS segments and ordinary video responses do not match it.
         boolean isPlaylist = isM3u8Path || isHlsMimeType;
-        if (!isPlaylist || (!rewritePlaylists && !detectStalkerCatchupPlaylist)) {
+        if (!isPlaylist || (!rewritePlaylists && !detectStalkerCatchupPlaylist)
+                || !bufferPlaylists) {
             return upstreamLength;
         }
 
@@ -104,28 +133,37 @@ final class GrowingHlsDataSource implements DataSource {
             if (count > 0) output.write(buffer, 0, count);
         }
 
-        String body = new String(output.toByteArray(), StandardCharsets.UTF_8);
-        if (!body.startsWith("#EXTM3U")) {
-            playlist = output.toByteArray();
-        } else {
-            // Some Stalker portals return catch-up HLS as a VOD playlist with
-            // ENDLIST even while the selected programme is still being aired.
-            // For Stalker URLs, opt in only when the playlist itself has both
-            // VOD and ENDLIST markers. Ordinary live playlists are passed
-            // through untouched, so their playback is not altered.
-            boolean stalkerCatchupPlaylist = detectStalkerCatchupPlaylist
-                    && body.contains("#EXT-X-PLAYLIST-TYPE:VOD")
-                    && body.contains("#EXT-X-ENDLIST");
-            if (!rewritePlaylists && !stalkerCatchupPlaylist) {
-                playlist = output.toByteArray();
-            } else {
-                String refreshed = body
-                        .replaceAll("(?m)^#EXT-X-PLAYLIST-TYPE:VOD[ \\t]*\\r?\\n?", "#EXT-X-PLAYLIST-TYPE:EVENT\\n")
-                        .replaceAll("(?m)^#EXT-X-ENDLIST[ \\t]*\\r?\\n?", "");
-                playlist = refreshed.getBytes(StandardCharsets.UTF_8);
-            }
-        }
+        playlist = rewritePlaylistBytes(output.toByteArray(),
+                rewritePlaylists, detectStalkerCatchupPlaylist);
         return playlist.length;
+    }
+
+    /**
+     * Applies the appendable catch-up playlist rewrite once the manifest has been
+     * read. PlaylistTrackingDataSource calls the same helper after its single read,
+     * while standalone GrowingHlsDataSource users retain the original behavior.
+     */
+    static byte[] rewritePlaylistBytes(byte[] bytes, boolean rewritePlaylists,
+                                       boolean detectStalkerCatchupPlaylist) {
+        if (bytes == null || bytes.length == 0) return bytes;
+        String body = new String(bytes, StandardCharsets.UTF_8);
+        if (!body.startsWith("#EXTM3U")) return bytes;
+
+        // Some Stalker portals return catch-up HLS as a VOD playlist with
+        // ENDLIST even while the selected programme is still being aired.
+        // For Stalker URLs, opt in only when the playlist itself has both
+        // VOD and ENDLIST markers. Ordinary live playlists are passed
+        // through untouched, so their playback is not altered.
+        boolean stalkerCatchupPlaylist = detectStalkerCatchupPlaylist
+                && body.contains("#EXT-X-PLAYLIST-TYPE:VOD")
+                && body.contains("#EXT-X-ENDLIST");
+        if (!rewritePlaylists && !stalkerCatchupPlaylist) return bytes;
+
+        String refreshed = body
+                .replaceAll("(?m)^#EXT-X-PLAYLIST-TYPE:VOD[ \\t]*\\r?\\n?",
+                        "#EXT-X-PLAYLIST-TYPE:EVENT\\n")
+                .replaceAll("(?m)^#EXT-X-ENDLIST[ \\t]*\\r?\\n?", "");
+        return refreshed.getBytes(StandardCharsets.UTF_8);
     }
 
     @Override
