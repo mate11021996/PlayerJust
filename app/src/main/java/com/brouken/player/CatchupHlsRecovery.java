@@ -60,11 +60,17 @@ final class CatchupHlsRecovery {
         controller.setPlaylistDataSourceFactory(growingDataSourceFactory);
 
         HlsDataSourceFactory hlsDataSourceFactory = dataType -> {
-            DataSource source = growingDataSourceFactory.createDataSource();
+            // PlaylistTrackingDataSource owns the one complete manifest read. Do not
+            // pre-buffer the same manifest again in GrowingHlsDataSource.
+            DataSource source = dataType == C.DATA_TYPE_MANIFEST
+                    ? growingDataSourceFactory.createDataSourceForPlaylistTracking()
+                    : growingDataSourceFactory.createDataSource();
             HlsDiagnostics.log("HLS_DATA_SOURCE_CREATE dataType=" + dataType);
             if (dataType == C.DATA_TYPE_MANIFEST) {
                 return new PlaylistTrackingDataSource(source, controller,
-                        enableBackgroundPlaylistRefresh, enableLiveBackgroundPlaylistRefresh);
+                        enableBackgroundPlaylistRefresh, enableLiveBackgroundPlaylistRefresh,
+                        growingDataSourceFactory.shouldRewritePlaylists(),
+                        growingDataSourceFactory.shouldDetectStalkerCatchupPlaylist());
             }
             // HLS uses separate data types for media, initialization data and keys.
             // A catch-up transport error can occur on any non-manifest request.
@@ -1127,16 +1133,21 @@ final class CatchupHlsRecovery {
         private final RecoveryController controller;
         private final boolean normalizeTargetDuration;
         private final boolean analyzeLivePlaylist;
+        private final boolean rewritePlaylists;
+        private final boolean detectStalkerCatchupPlaylist;
         private Uri playlistUri;
         private byte[] playlistBytes;
         private int playlistPosition;
 
         PlaylistTrackingDataSource(DataSource upstream, RecoveryController controller,
-                                   boolean normalizeTargetDuration, boolean analyzeLivePlaylist) {
+                                   boolean normalizeTargetDuration, boolean analyzeLivePlaylist,
+                                   boolean rewritePlaylists, boolean detectStalkerCatchupPlaylist) {
             this.upstream = upstream;
             this.controller = controller;
             this.normalizeTargetDuration = normalizeTargetDuration;
             this.analyzeLivePlaylist = analyzeLivePlaylist;
+            this.rewritePlaylists = rewritePlaylists;
+            this.detectStalkerCatchupPlaylist = detectStalkerCatchupPlaylist;
         }
 
         @Override
@@ -1189,16 +1200,23 @@ final class CatchupHlsRecovery {
                                         + contentType(upstream.getResponseHeaders()) + ")");
                     }
 
+                    // The tracking layer now performs the Stalker VOD-to-EVENT rewrite
+                    // itself. The inner GrowingHlsDataSource is a pass-through for this
+                    // request, so the HTTP manifest is read into memory only once.
+                    byte[] appendablePlaylistBytes = GrowingHlsDataSource.rewritePlaylistBytes(
+                            bytes, rewritePlaylists, detectStalkerCatchupPlaylist);
+
                     // Read-only analysis of the validated catch-up/live manifest.
                     // Only catch-up manifests are normalized before Media3 receives them.
                     if (normalizeTargetDuration || analyzeLivePlaylist) {
                         // Read-only segment-duration analysis for catch-up and recognized
                         // live HLS. Only catch-up manifests are ever normalized below.
-                        HlsDiagnostics.analyzePlaylist(bytes);
+                        HlsDiagnostics.analyzePlaylist(appendablePlaylistBytes);
                     }
 
                     byte[] mediaPlaylistBytes = normalizeTargetDuration
-                            ? normalizeCatchupTargetDuration(bytes) : bytes;
+                            ? normalizeCatchupTargetDuration(appendablePlaylistBytes)
+                            : appendablePlaylistBytes;
                     playlistBytes = mediaPlaylistBytes;
                     playlistPosition = 0;                    Uri responseUri = upstream.getUri() != null ? upstream.getUri() : playlistUri;
                     controller.onPlaylistLoaded(playlistUri, responseUri, mediaPlaylistBytes);
