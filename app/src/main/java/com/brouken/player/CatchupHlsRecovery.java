@@ -275,6 +275,9 @@ final class CatchupHlsRecovery {
         private volatile HlsPlaylistTracker tracker;
         private volatile Handler trackerHandler;
         private volatile DataSource.Factory playlistDataSourceFactory;
+        // A portal may invalidate the previous lvtoken whenever a playlist is fetched.
+        // Serialize direct refreshes so older/concurrent responses cannot replace newer URLs.
+        private final Object directPlaylistRefreshLock = new Object();
         private volatile DataSpec activePlaylistDataSpec;
         private volatile Uri activePlaylistRequestUri;
         private volatile Uri activePlaylistUri;
@@ -293,7 +296,11 @@ final class CatchupHlsRecovery {
         // outage refresh discards old playlist snapshots. This lets a segment request
         // already in flight be matched to its newly tokenized URL by media sequence.
         private final LinkedHashMap<String, Long> segmentSequenceHistory = new LinkedHashMap<>();
+        // Tokenized URLs can be replaced hundreds of times during a catch-up session.
+        // Match old Media3 requests by their stable URI identity, not only the full URL.
+        private final LinkedHashMap<String, Long> segmentSequenceIdentityHistory = new LinkedHashMap<>();
         private static final int MAX_SEGMENT_SEQUENCE_HISTORY = 512;
+        private static final int MAX_SEGMENT_SEQUENCE_IDENTITY_HISTORY = 4096;
         private static final int CATCHUP_SEGMENT_CACHE_MAX_BYTES = 12 * 1024 * 1024;
         // A single completed catch-up TS segment can be reused by a later seek.
         // This cache issues no extra network requests and is capped at 12 MiB.
@@ -488,19 +495,39 @@ final class CatchupHlsRecovery {
          * Keep all other query parameters so separate streams on the same endpoint do
          * not collide in the recovery snapshot cache.
          */
+        private static boolean isRotatingTokenParameter(String name) {
+            String lower = name.toLowerCase(java.util.Locale.ROOT);
+            return "lvtoken".equals(lower) || "token".equals(lower)
+                    || "access_token".equals(lower) || "auth".equals(lower)
+                    || "signature".equals(lower) || "sig".equals(lower)
+                    || "expires".equals(lower) || "exp".equals(lower)
+                    || "jwt".equals(lower) || "session".equals(lower);
+        }
+
         private static String playlistSnapshotKey(Uri uri) {
             if (uri == null) return "";
             Uri.Builder builder = uri.buildUpon().clearQuery().fragment(null);
             java.util.Set<String> names = new java.util.TreeSet<>(uri.getQueryParameterNames());
             for (String name : names) {
-                String lower = name.toLowerCase(java.util.Locale.ROOT);
-                if ("lvtoken".equals(lower) || "token".equals(lower)
-                        || "access_token".equals(lower) || "auth".equals(lower)
-                        || "signature".equals(lower) || "sig".equals(lower)
-                        || "expires".equals(lower) || "exp".equals(lower)
-                        || "jwt".equals(lower) || "session".equals(lower)) {
-                    continue;
+                if (isRotatingTokenParameter(name)) continue;
+                for (String value : uri.getQueryParameters(name)) {
+                    builder.appendQueryParameter(name, value);
                 }
+            }
+            return builder.build().toString();
+        }
+
+        /**
+         * HLS media sequence is stable while portal-issued authorization values rotate.
+         * Keep non-auth query parameters (for example the per-segment hash) in the key
+         * so distinct segments do not collapse into one identity.
+         */
+        private static String segmentSequenceIdentityKey(Uri uri) {
+            if (uri == null) return null;
+            Uri.Builder builder = uri.buildUpon().clearQuery().fragment(null);
+            java.util.Set<String> names = new java.util.TreeSet<>(uri.getQueryParameterNames());
+            for (String name : names) {
+                if (isRotatingTokenParameter(name)) continue;
                 for (String value : uri.getQueryParameters(name)) {
                     builder.appendQueryParameter(name, value);
                 }
@@ -606,11 +633,33 @@ final class CatchupHlsRecovery {
             // Keep a bounded identity-only history. The old URLs are never selected for
             // playback again; they are retained solely so a reopened DataSource can tell
             // which HLS media sequence its failed request belonged to.
+            Map<String, Long> identitiesInPlaylist = new HashMap<>();
+            java.util.Set<String> ambiguousIdentities = new java.util.HashSet<>();
             for (Map.Entry<Long, Uri> entry : segments.entrySet()) {
                 segmentSequenceHistory.put(entry.getValue().toString(), entry.getKey());
+                String identity = segmentSequenceIdentityKey(entry.getValue());
+                if (identity != null) {
+                    Long previousSequence = identitiesInPlaylist.put(identity, entry.getKey());
+                    if (previousSequence != null && previousSequence.longValue() != entry.getKey()) {
+                        ambiguousIdentities.add(identity);
+                    }
+                }
+            }
+            for (Map.Entry<String, Long> entry : identitiesInPlaylist.entrySet()) {
+                if (ambiguousIdentities.contains(entry.getKey())) {
+                    segmentSequenceIdentityHistory.remove(entry.getKey());
+                } else {
+                    segmentSequenceIdentityHistory.put(entry.getKey(), entry.getValue());
+                }
             }
             while (segmentSequenceHistory.size() > MAX_SEGMENT_SEQUENCE_HISTORY) {
                 java.util.Iterator<String> oldest = segmentSequenceHistory.keySet().iterator();
+                if (!oldest.hasNext()) break;
+                oldest.next();
+                oldest.remove();
+            }
+            while (segmentSequenceIdentityHistory.size() > MAX_SEGMENT_SEQUENCE_IDENTITY_HISTORY) {
+                java.util.Iterator<String> oldest = segmentSequenceIdentityHistory.keySet().iterator();
                 if (!oldest.hasNext()) break;
                 oldest.next();
                 oldest.remove();
@@ -694,7 +743,9 @@ final class CatchupHlsRecovery {
                 Long sequence = snapshot.sequenceByUri.get(key);
                 if (sequence != null) return sequence;
             }
-            return segmentSequenceHistory.get(key);
+            Long historicalSequence = segmentSequenceHistory.get(key);
+            if (historicalSequence != null) return historicalSequence;
+            return segmentSequenceIdentityHistory.get(segmentSequenceIdentityKey(segmentUri));
         }
 
         private PlaylistSnapshot latestSnapshotFor(Uri playlistUri) {
@@ -803,6 +854,15 @@ final class CatchupHlsRecovery {
             }
             HlsDiagnostics.log("CATCHUP_TRANSPORT_INTERRUPTION_CONFIRMED phase=" + phase
                     + " failure=" + describeHttpFailure(error));
+            if (isAuthorizationFailure(error)) {
+                // A 401/403 is handled by the failed segment's same-sequence refresh
+                // below. A second 2-second portal poll races that recovery and can
+                // invalidate the newly issued token before Media3 uses it.
+                stopCatchupOutagePortalRefresh();
+                HlsDiagnostics.log("CATCHUP_PORTAL_OUTAGE_REFRESH_SKIPPED"
+                        + " reason=auth_retry_uses_same_sequence");
+                return;
+            }
             startCatchupOutagePortalRefresh();
         }
 
@@ -830,6 +890,12 @@ final class CatchupHlsRecovery {
         }
 
         private void fetchPlaylistDirectly(Uri playlistUri) {
+            synchronized (directPlaylistRefreshLock) {
+                fetchPlaylistDirectlyLocked(playlistUri);
+            }
+        }
+
+        private void fetchPlaylistDirectlyLocked(Uri playlistUri) {
             DataSource.Factory factory = playlistDataSourceFactory;
             if (factory == null || playlistUri == null) return;
 
@@ -953,7 +1019,7 @@ final class CatchupHlsRecovery {
                     // Its bundle key is not guaranteed to match the redirected URI
                     // exposed by DataSource.getUri(), and Media3 1.6.0-rc02 can NPE
                     // when asked to refresh a URI that has no registered bundle.
-                    nextRefreshMs = now + 750L;
+                    nextRefreshMs = now + 1_500L;
                 }
 
                 try {
