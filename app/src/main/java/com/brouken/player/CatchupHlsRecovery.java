@@ -1127,7 +1127,7 @@ final class CatchupHlsRecovery {
      */
     private static final class PlaylistTrackingDataSource implements DataSource {
         private static final long[] RETRY_DELAYS_MS = {250, 600, 1200};
-        private static final int MAX_PLAYLIST_BYTES = 2 * 1024 * 1024;
+        private static final int MAX_PLAYLIST_BYTES = 16 * 1024 * 1024;
 
         private final DataSource upstream;
         private final RecoveryController controller;
@@ -1183,7 +1183,7 @@ final class CatchupHlsRecovery {
                             output.write(buffer, 0, count);
                             if (output.size() > MAX_PLAYLIST_BYTES) {
                                 throw new InvalidHlsPlaylistException(
-                                        "HLS manifest exceeded the 2 MiB safety limit");
+                                        "HLS manifest exceeded the 16 MiB safety limit");
                             }
                         }
                     }
