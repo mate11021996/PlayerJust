@@ -27,11 +27,11 @@ jobs:
         run: ./gradlew testLatestUniversalDebugUnitTest assembleLatestUniversalDebug
       - name: Show generated Latest Universal Debug APK
         run: find app/build/outputs/apk/latestUniversal/debug -maxdepth 1 -type f -name '*.apk' -print
-      # Build 325: catch-up HLS forward-buffer headroom
+      # Build 326: only suppress catch-up stall recovery at the real timeline edge
       - name: Upload Latest Universal Debug APK only
         uses: actions/upload-artifact@v4
         with:
-          name: Just-Player-Build-325-Latest-Universal-Debug
+          name: Just-Player-Build-326-Latest-Universal-Debug
           path: app/build/outputs/apk/latestUniversal/debug/*.apk
           if-no-files-found: error
           retention-days: 14
