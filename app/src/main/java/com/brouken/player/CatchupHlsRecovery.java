@@ -1624,12 +1624,11 @@ final class CatchupHlsRecovery {
                     + safeUri(segmentBaseSpec == null ? null : segmentBaseSpec.uri)
                     + " bytesRead=" + bytesRead + " " + describeHttpFailure(error));
 
-            if (isExpiredSegment(error)) {
+            if (isAuthorizationFailure(error)) {
                 // A 401/403 can also arrive after a segment has started streaming.
                 // Renew the portal-issued URL and resume this same sequence at the
                 // exact byte offset already consumed by Media3.
-                controller.recordCatchupTransportFailure(error,
-                        isAuthorizationFailure(error) ? "READ_AUTH" : "READ_EXPIRED");
+                controller.recordCatchupTransportFailure(error, "READ_AUTH");
                 if (dataType == C.DATA_TYPE_MEDIA && controller.isCatchupHlsPlayback()
                         && requestedSegmentSequence != null && segmentBaseSpec != null
                         && controller.activePlaylistUri != null) {
