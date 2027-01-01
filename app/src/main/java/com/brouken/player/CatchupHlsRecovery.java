@@ -1218,7 +1218,8 @@ final class CatchupHlsRecovery {
                             ? normalizeCatchupTargetDuration(appendablePlaylistBytes)
                             : appendablePlaylistBytes;
                     playlistBytes = mediaPlaylistBytes;
-                    playlistPosition = 0;                    Uri responseUri = upstream.getUri() != null ? upstream.getUri() : playlistUri;
+                    playlistPosition = 0;
+                    Uri responseUri = upstream.getUri() != null ? upstream.getUri() : playlistUri;
                     controller.onPlaylistLoaded(playlistUri, responseUri, mediaPlaylistBytes);
                     HlsDiagnostics.log("PLAYLIST_RESPONSE requestUri=" + safeUri(playlistUri)
                             + " responseUri=" + safeUri(responseUri)
